@@ -1,0 +1,1177 @@
+use crate::pdf_engine::cache::{RenderCache, RenderCacheKey};
+use crate::pdf_engine::text_reflow::{
+    apply_paragraph_edit_on_doc, apply_redactions_on_page, extract_paragraphs_from_page,
+};
+use crate::pdf_engine::types::{
+    BookmarkNode, DocumentInfo, EditableParagraph, NormalizedRect, PageDimension,
+    ParagraphEditRequest, PdfError, RectPt, SearchMatch, TextCharRect,
+};
+use image::{ImageFormat, RgbaImage};
+use pdfium_render::prelude::*;
+use std::collections::HashMap;
+use std::io::Cursor;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{self, Sender};
+use tokio::sync::oneshot;
+use uuid::Uuid;
+
+struct OpenDoc {
+    path: String,
+    password: Option<&'static str>,
+    revision: u64,
+    doc: PdfDocument<'static>,
+}
+
+enum WorkerCmd {
+    OpenDocument {
+        path: String,
+        password: Option<String>,
+        reply: oneshot::Sender<Result<DocumentInfo, PdfError>>,
+    },
+    CloseDocument {
+        doc_id: String,
+        reply: oneshot::Sender<Result<(), PdfError>>,
+    },
+    SaveDocument {
+        doc_id: String,
+        target_path: Option<String>,
+        reply: oneshot::Sender<Result<DocumentInfo, PdfError>>,
+    },
+    RenderPage {
+        doc_id: String,
+        page_index: u32,
+        width_px: u32,
+        is_thumb: bool,
+        reply: oneshot::Sender<Result<Vec<u8>, PdfError>>,
+    },
+    GetPageTextLayout {
+        doc_id: String,
+        page_index: u32,
+        reply: oneshot::Sender<Result<Vec<TextCharRect>, PdfError>>,
+    },
+    GetBookmarks {
+        doc_id: String,
+        reply: oneshot::Sender<Result<Vec<BookmarkNode>, PdfError>>,
+    },
+    SearchText {
+        doc_id: String,
+        query: String,
+        case_sensitive: bool,
+        reply: oneshot::Sender<Result<Vec<SearchMatch>, PdfError>>,
+    },
+    RotatePages {
+        doc_id: String,
+        pages: Vec<u32>,
+        degrees: i16,
+        reply: oneshot::Sender<Result<DocumentInfo, PdfError>>,
+    },
+    DeletePages {
+        doc_id: String,
+        pages: Vec<u32>,
+        reply: oneshot::Sender<Result<DocumentInfo, PdfError>>,
+    },
+    InsertBlankPage {
+        doc_id: String,
+        at_index: u32,
+        width_pt: f32,
+        height_pt: f32,
+        reply: oneshot::Sender<Result<DocumentInfo, PdfError>>,
+    },
+    ReorderPages {
+        doc_id: String,
+        from_index: u32,
+        to_index: u32,
+        reply: oneshot::Sender<Result<DocumentInfo, PdfError>>,
+    },
+    ExtractPages {
+        doc_id: String,
+        pages: Vec<u32>,
+        output_path: String,
+        reply: oneshot::Sender<Result<(), PdfError>>,
+    },
+    MergeDocuments {
+        paths: Vec<String>,
+        output_path: String,
+        reply: oneshot::Sender<Result<(), PdfError>>,
+    },
+    ExtractEditableParagraphs {
+        doc_id: String,
+        page_index: u32,
+        reply: oneshot::Sender<Result<Vec<EditableParagraph>, PdfError>>,
+    },
+    ApplyParagraphEdit {
+        doc_id: String,
+        page_index: u32,
+        edit: ParagraphEditRequest,
+        reply: oneshot::Sender<Result<DocumentInfo, PdfError>>,
+    },
+    ApplyRedactions {
+        doc_id: String,
+        page_index: u32,
+        areas: Vec<RectPt>,
+        reply: oneshot::Sender<Result<DocumentInfo, PdfError>>,
+    },
+}
+
+#[derive(Clone)]
+pub struct PdfEngineHandle {
+    tx: Sender<WorkerCmd>,
+}
+
+impl PdfEngineHandle {
+    pub fn spawn() -> Self {
+        let (tx, rx) = mpsc::channel::<WorkerCmd>();
+
+        std::thread::Builder::new()
+            .name("pdfium-worker".to_string())
+            .spawn(move || {
+                let pdfium = match init_pdfium() {
+                    Ok(p) => Box::leak(Box::new(p)) as &'static Pdfium,
+                    Err(err) => {
+                        eprintln!("FATAL PDFium init error: {err}");
+                        while let Ok(cmd) = rx.recv() {
+                            reply_init_error(cmd, &err.to_string());
+                        }
+                        return;
+                    }
+                };
+
+                let mut docs: HashMap<String, OpenDoc> = HashMap::new();
+                // 150 MB LRU cache for rendered pages and thumbnails
+                let mut cache = RenderCache::new(150 * 1024 * 1024);
+
+                while let Ok(cmd) = rx.recv() {
+                    match cmd {
+                        WorkerCmd::OpenDocument {
+                            path,
+                            password,
+                            reply,
+                        } => {
+                            let res = handle_open(pdfium, &mut docs, path, password);
+                            let _ = reply.send(res);
+                        }
+                        WorkerCmd::CloseDocument { doc_id, reply } => {
+                            docs.remove(&doc_id);
+                            cache.invalidate_doc(&doc_id);
+                            let _ = reply.send(Ok(()));
+                        }
+                        WorkerCmd::SaveDocument {
+                            doc_id,
+                            target_path,
+                            reply,
+                        } => {
+                            let res = handle_save(pdfium, &mut docs, &mut cache, &doc_id, target_path);
+                            let _ = reply.send(res);
+                        }
+                        WorkerCmd::RenderPage {
+                            doc_id,
+                            page_index,
+                            width_px,
+                            is_thumb,
+                            reply,
+                        } => {
+                            let res =
+                                handle_render(&docs, &mut cache, &doc_id, page_index, width_px, is_thumb);
+                            let _ = reply.send(res);
+                        }
+                        WorkerCmd::GetPageTextLayout {
+                            doc_id,
+                            page_index,
+                            reply,
+                        } => {
+                            let res = handle_text_layout(&docs, &doc_id, page_index);
+                            let _ = reply.send(res);
+                        }
+                        WorkerCmd::GetBookmarks { doc_id, reply } => {
+                            let res = handle_bookmarks(&docs, &doc_id);
+                            let _ = reply.send(res);
+                        }
+                        WorkerCmd::SearchText {
+                            doc_id,
+                            query,
+                            case_sensitive,
+                            reply,
+                        } => {
+                            let res = handle_search(&docs, &doc_id, &query, case_sensitive);
+                            let _ = reply.send(res);
+                        }
+                        WorkerCmd::RotatePages {
+                            doc_id,
+                            pages,
+                            degrees,
+                            reply,
+                        } => {
+                            let res =
+                                handle_rotate(&mut docs, &mut cache, &doc_id, &pages, degrees);
+                            let _ = reply.send(res);
+                        }
+                        WorkerCmd::DeletePages {
+                            doc_id,
+                            pages,
+                            reply,
+                        } => {
+                            let res = handle_delete(&mut docs, &mut cache, &doc_id, &pages);
+                            let _ = reply.send(res);
+                        }
+                        WorkerCmd::InsertBlankPage {
+                            doc_id,
+                            at_index,
+                            width_pt,
+                            height_pt,
+                            reply,
+                        } => {
+                            let res = handle_insert_blank(
+                                &mut docs,
+                                &mut cache,
+                                &doc_id,
+                                at_index,
+                                width_pt,
+                                height_pt,
+                            );
+                            let _ = reply.send(res);
+                        }
+                    WorkerCmd::ReorderPages {
+                        doc_id,
+                        from_index,
+                        to_index,
+                        reply,
+                    } => {
+                        let res = handle_reorder(
+                            pdfium,
+                            &mut docs,
+                            &mut cache,
+                            &doc_id,
+                            from_index,
+                            to_index,
+                        );
+                        let _ = reply.send(res);
+                    }
+                        WorkerCmd::ExtractPages {
+                            doc_id,
+                            pages,
+                            output_path,
+                            reply,
+                        } => {
+                            let res = handle_extract(pdfium, &docs, &doc_id, &pages, &output_path);
+                            let _ = reply.send(res);
+                        }
+                        WorkerCmd::MergeDocuments {
+                            paths,
+                            output_path,
+                            reply,
+                        } => {
+                            let res = handle_merge(pdfium, &paths, &output_path);
+                            let _ = reply.send(res);
+                        }
+                        WorkerCmd::ExtractEditableParagraphs {
+                            doc_id,
+                            page_index,
+                            reply,
+                        } => {
+                            let res = handle_extract_paragraphs(&docs, &doc_id, page_index);
+                            let _ = reply.send(res);
+                        }
+                        WorkerCmd::ApplyParagraphEdit {
+                            doc_id,
+                            page_index,
+                            edit,
+                            reply,
+                        } => {
+                            let res = handle_apply_paragraph_edit(
+                                &mut docs,
+                                &mut cache,
+                                &doc_id,
+                                page_index,
+                                &edit,
+                            );
+                            let _ = reply.send(res);
+                        }
+                        WorkerCmd::ApplyRedactions {
+                            doc_id,
+                            page_index,
+                            areas,
+                            reply,
+                        } => {
+                            let res = handle_apply_redactions(
+                                &mut docs,
+                                &mut cache,
+                                &doc_id,
+                                page_index,
+                                &areas,
+                            );
+                            let _ = reply.send(res);
+                        }
+                    }
+                }
+            })
+            .expect("failed to spawn pdfium-worker thread");
+
+        Self { tx }
+    }
+
+    async fn call<T>(&self, build: impl FnOnce(oneshot::Sender<Result<T, PdfError>>) -> WorkerCmd) -> Result<T, PdfError> {
+        let (tx, rx) = oneshot::channel();
+        self.tx
+            .send(build(tx))
+            .map_err(|_| PdfError::Worker("El hilo de PDFium se detuvo".to_string()))?;
+        rx.await
+            .map_err(|_| PdfError::Worker("El hilo de PDFium no respondió".to_string()))?
+    }
+
+    pub async fn open_document(
+        &self,
+        path: String,
+        password: Option<String>,
+    ) -> Result<DocumentInfo, PdfError> {
+        self.call(|reply| WorkerCmd::OpenDocument {
+            path,
+            password,
+            reply,
+        })
+        .await
+    }
+
+    pub async fn close_document(&self, doc_id: String) -> Result<(), PdfError> {
+        self.call(|reply| WorkerCmd::CloseDocument { doc_id, reply })
+            .await
+    }
+
+    pub async fn save_document(
+        &self,
+        doc_id: String,
+        target_path: Option<String>,
+    ) -> Result<DocumentInfo, PdfError> {
+        self.call(|reply| WorkerCmd::SaveDocument {
+            doc_id,
+            target_path,
+            reply,
+        })
+        .await
+    }
+
+    pub async fn render_page(
+        &self,
+        doc_id: String,
+        page_index: u32,
+        width_px: u32,
+        is_thumb: bool,
+    ) -> Result<Vec<u8>, PdfError> {
+        self.call(|reply| WorkerCmd::RenderPage {
+            doc_id,
+            page_index,
+            width_px,
+            is_thumb,
+            reply,
+        })
+        .await
+    }
+
+    pub async fn get_page_text_layout(
+        &self,
+        doc_id: String,
+        page_index: u32,
+    ) -> Result<Vec<TextCharRect>, PdfError> {
+        self.call(|reply| WorkerCmd::GetPageTextLayout {
+            doc_id,
+            page_index,
+            reply,
+        })
+        .await
+    }
+
+    pub async fn get_bookmarks(&self, doc_id: String) -> Result<Vec<BookmarkNode>, PdfError> {
+        self.call(|reply| WorkerCmd::GetBookmarks { doc_id, reply })
+            .await
+    }
+
+    pub async fn search_text(
+        &self,
+        doc_id: String,
+        query: String,
+        case_sensitive: bool,
+    ) -> Result<Vec<SearchMatch>, PdfError> {
+        self.call(|reply| WorkerCmd::SearchText {
+            doc_id,
+            query,
+            case_sensitive,
+            reply,
+        })
+        .await
+    }
+
+    pub async fn rotate_pages(
+        &self,
+        doc_id: String,
+        pages: Vec<u32>,
+        degrees: i16,
+    ) -> Result<DocumentInfo, PdfError> {
+        self.call(|reply| WorkerCmd::RotatePages {
+            doc_id,
+            pages,
+            degrees,
+            reply,
+        })
+        .await
+    }
+
+    pub async fn delete_pages(
+        &self,
+        doc_id: String,
+        pages: Vec<u32>,
+    ) -> Result<DocumentInfo, PdfError> {
+        self.call(|reply| WorkerCmd::DeletePages {
+            doc_id,
+            pages,
+            reply,
+        })
+        .await
+    }
+
+    pub async fn insert_blank_page(
+        &self,
+        doc_id: String,
+        at_index: u32,
+        width_pt: f32,
+        height_pt: f32,
+    ) -> Result<DocumentInfo, PdfError> {
+        self.call(|reply| WorkerCmd::InsertBlankPage {
+            doc_id,
+            at_index,
+            width_pt,
+            height_pt,
+            reply,
+        })
+        .await
+    }
+
+    pub async fn reorder_pages(
+        &self,
+        doc_id: String,
+        from_index: u32,
+        to_index: u32,
+    ) -> Result<DocumentInfo, PdfError> {
+        self.call(|reply| WorkerCmd::ReorderPages {
+            doc_id,
+            from_index,
+            to_index,
+            reply,
+        })
+        .await
+    }
+
+    pub async fn extract_pages(
+        &self,
+        doc_id: String,
+        pages: Vec<u32>,
+        output_path: String,
+    ) -> Result<(), PdfError> {
+        self.call(|reply| WorkerCmd::ExtractPages {
+            doc_id,
+            pages,
+            output_path,
+            reply,
+        })
+        .await
+    }
+
+    pub async fn merge_documents(
+        &self,
+        paths: Vec<String>,
+        output_path: String,
+    ) -> Result<(), PdfError> {
+        self.call(|reply| WorkerCmd::MergeDocuments {
+            paths,
+            output_path,
+            reply,
+        })
+        .await
+    }
+
+    pub async fn extract_editable_paragraphs(
+        &self,
+        doc_id: String,
+        page_index: u32,
+    ) -> Result<Vec<EditableParagraph>, PdfError> {
+        self.call(|reply| WorkerCmd::ExtractEditableParagraphs {
+            doc_id,
+            page_index,
+            reply,
+        })
+        .await
+    }
+
+    pub async fn apply_paragraph_edit(
+        &self,
+        doc_id: String,
+        page_index: u32,
+        edit: ParagraphEditRequest,
+    ) -> Result<DocumentInfo, PdfError> {
+        self.call(|reply| WorkerCmd::ApplyParagraphEdit {
+            doc_id,
+            page_index,
+            edit,
+            reply,
+        })
+        .await
+    }
+
+    pub async fn apply_redactions(
+        &self,
+        doc_id: String,
+        page_index: u32,
+        areas: Vec<RectPt>,
+    ) -> Result<DocumentInfo, PdfError> {
+        self.call(|reply| WorkerCmd::ApplyRedactions {
+            doc_id,
+            page_index,
+            areas,
+            reply,
+        })
+        .await
+    }
+}
+
+fn reply_init_error(cmd: WorkerCmd, msg: &str) {
+    let err = PdfError::LibraryLoad(msg.to_string());
+    match cmd {
+        WorkerCmd::OpenDocument { reply, .. } => {
+            let _ = reply.send(Err(err));
+        }
+        WorkerCmd::CloseDocument { reply, .. } => {
+            let _ = reply.send(Err(err));
+        }
+        WorkerCmd::SaveDocument { reply, .. } => {
+            let _ = reply.send(Err(err));
+        }
+        WorkerCmd::RenderPage { reply, .. } => {
+            let _ = reply.send(Err(err));
+        }
+        WorkerCmd::GetPageTextLayout { reply, .. } => {
+            let _ = reply.send(Err(err));
+        }
+        WorkerCmd::GetBookmarks { reply, .. } => {
+            let _ = reply.send(Err(err));
+        }
+        WorkerCmd::SearchText { reply, .. } => {
+            let _ = reply.send(Err(err));
+        }
+        WorkerCmd::RotatePages { reply, .. }
+        | WorkerCmd::DeletePages { reply, .. }
+        | WorkerCmd::InsertBlankPage { reply, .. }
+        | WorkerCmd::ReorderPages { reply, .. }
+        | WorkerCmd::ApplyParagraphEdit { reply, .. }
+        | WorkerCmd::ApplyRedactions { reply, .. } => {
+            let _ = reply.send(Err(err));
+        }
+        WorkerCmd::ExtractEditableParagraphs { reply, .. } => {
+            let _ = reply.send(Err(err));
+        }
+        WorkerCmd::ExtractPages { reply, .. } | WorkerCmd::MergeDocuments { reply, .. } => {
+            let _ = reply.send(Err(err));
+        }
+    }
+}
+
+fn init_pdfium() -> Result<Pdfium, PdfError> {
+    let mut candidate_dirs: Vec<PathBuf> = Vec::new();
+
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            candidate_dirs.push(dir.to_path_buf());
+            candidate_dirs.push(dir.join("bin"));
+        }
+    }
+    if let Ok(cwd) = std::env::current_dir() {
+        candidate_dirs.push(cwd.clone());
+        candidate_dirs.push(cwd.join("bin"));
+        candidate_dirs.push(cwd.join("src-tauri").join("bin"));
+    }
+
+    for dir in candidate_dirs {
+        let lib_path = Pdfium::pdfium_platform_library_name_at_path(&dir);
+        if lib_path.exists() {
+            if let Ok(bindings) = Pdfium::bind_to_library(&lib_path) {
+                return Ok(Pdfium::new(bindings));
+            }
+        }
+    }
+
+    Pdfium::bind_to_system_library()
+        .map(Pdfium::new)
+        .map_err(|e| PdfError::LibraryLoad(format!("{e:?}")))
+}
+
+fn build_doc_info(doc_id: &str, open: &OpenDoc) -> DocumentInfo {
+    let pages_collection = open.doc.pages();
+    let count = pages_collection.len() as u32;
+    let mut pages = Vec::with_capacity(count as usize);
+
+    for (idx, page) in pages_collection.iter().enumerate() {
+        let rotation = match page.rotation() {
+            Ok(PdfPageRenderRotation::Degrees90) => 90,
+            Ok(PdfPageRenderRotation::Degrees180) => 180,
+            Ok(PdfPageRenderRotation::Degrees270) => 270,
+            _ => 0,
+        };
+        pages.push(PageDimension {
+            index: idx as u32,
+            width_pt: page.width().value,
+            height_pt: page.height().value,
+            rotation,
+        });
+    }
+
+    let metadata = open.doc.metadata();
+    let title = metadata
+        .get(PdfDocumentMetadataTagType::Title)
+        .map(|t| t.value().to_string())
+        .filter(|s| !s.trim().is_empty());
+    let author = metadata
+        .get(PdfDocumentMetadataTagType::Author)
+        .map(|t| t.value().to_string())
+        .filter(|s| !s.trim().is_empty());
+
+    let file_name = Path::new(&open.path)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("documento.pdf")
+        .to_string();
+
+    DocumentInfo {
+        doc_id: doc_id.to_string(),
+        path: open.path.clone(),
+        file_name,
+        title,
+        author,
+        page_count: count,
+        pages,
+        revision: open.revision,
+    }
+}
+
+fn handle_open(
+    pdfium: &'static Pdfium,
+    docs: &mut HashMap<String, OpenDoc>,
+    path: String,
+    password: Option<String>,
+) -> Result<DocumentInfo, PdfError> {
+    let leaked_pw: Option<&'static str> =
+        password.map(|p| Box::leak(p.into_boxed_str()) as &'static str);
+    let doc = pdfium
+        .load_pdf_from_file(&path, leaked_pw)
+        .map_err(|e| PdfError::OpenFailed(format!("{e:?}")))?;
+
+    let doc_id = Uuid::new_v4().to_string();
+    let open = OpenDoc {
+        path,
+        password: leaked_pw,
+        revision: 1,
+        doc,
+    };
+    let info = build_doc_info(&doc_id, &open);
+    docs.insert(doc_id, open);
+    Ok(info)
+}
+
+fn handle_save(
+    pdfium: &'static Pdfium,
+    docs: &mut HashMap<String, OpenDoc>,
+    cache: &mut RenderCache,
+    doc_id: &str,
+    target_path: Option<String>,
+) -> Result<DocumentInfo, PdfError> {
+    let (final_dest, tmp_path, pass, next_rev) = {
+        let open = docs
+            .get(doc_id)
+            .ok_or_else(|| PdfError::DocumentNotFound(doc_id.to_string()))?;
+        let dest = target_path.unwrap_or_else(|| open.path.clone());
+        let tmp = format!("{dest}.{}.tmp", Uuid::new_v4());
+        open.doc
+            .save_to_file(&tmp)
+            .map_err(|e| PdfError::Pdfium(format!("{e:?}")))?;
+        (dest, tmp, open.password, open.revision + 1)
+    };
+
+    // Drop existing document handle before replacing file on Windows
+    docs.remove(doc_id);
+    if Path::new(&final_dest).exists() {
+        std::fs::remove_file(&final_dest)?;
+    }
+    std::fs::rename(&tmp_path, &final_dest)?;
+
+    let reopened = pdfium
+        .load_pdf_from_file(&final_dest, pass)
+        .map_err(|e| PdfError::OpenFailed(format!("{e:?}")))?;
+
+    let open = OpenDoc {
+        path: final_dest,
+        password: pass,
+        revision: next_rev,
+        doc: reopened,
+    };
+    let info = build_doc_info(doc_id, &open);
+    docs.insert(doc_id.to_string(), open);
+    cache.invalidate_doc(doc_id);
+    Ok(info)
+}
+
+fn handle_render(
+    docs: &HashMap<String, OpenDoc>,
+    cache: &mut RenderCache,
+    doc_id: &str,
+    page_index: u32,
+    width_px: u32,
+    is_thumb: bool,
+) -> Result<Vec<u8>, PdfError> {
+    let open = docs
+        .get(doc_id)
+        .ok_or_else(|| PdfError::DocumentNotFound(doc_id.to_string()))?;
+
+    let clamped_width = width_px.clamp(64, 4096);
+    let cache_key = RenderCacheKey {
+        doc_id: doc_id.to_string(),
+        revision: open.revision,
+        page_index,
+        width_px: clamped_width,
+        is_thumb,
+    };
+
+    if let Some(cached) = cache.get(&cache_key) {
+        return Ok(cached);
+    }
+
+    let idx = u16::try_from(page_index).map_err(|_| PdfError::InvalidPage(page_index))?;
+    let page = open
+        .doc
+        .pages()
+        .get(idx)
+        .map_err(|_| PdfError::InvalidPage(page_index))?;
+
+    let config = PdfRenderConfig::new()
+        .set_target_width(clamped_width as i32)
+        .render_form_data(true)
+        .render_annotations(true);
+
+    let bitmap = page
+        .render_with_config(&config)
+        .map_err(|e| PdfError::Pdfium(format!("{e:?}")))?;
+
+    let w = bitmap.width() as u32;
+    let h = bitmap.height() as u32;
+    let rgba = bitmap.as_rgba_bytes();
+
+    let img = RgbaImage::from_raw(w, h, rgba)
+        .ok_or_else(|| PdfError::ImageEncode("Buffer RGBA inválido".to_string()))?;
+
+    let mut png_bytes = Vec::new();
+    img.write_to(&mut Cursor::new(&mut png_bytes), ImageFormat::Png)
+        .map_err(|e| PdfError::ImageEncode(e.to_string()))?;
+
+    cache.insert(cache_key, png_bytes.clone());
+    Ok(png_bytes)
+}
+
+fn handle_text_layout(
+    docs: &HashMap<String, OpenDoc>,
+    doc_id: &str,
+    page_index: u32,
+) -> Result<Vec<TextCharRect>, PdfError> {
+    let open = docs
+        .get(doc_id)
+        .ok_or_else(|| PdfError::DocumentNotFound(doc_id.to_string()))?;
+    let idx = u16::try_from(page_index).map_err(|_| PdfError::InvalidPage(page_index))?;
+    let page = open
+        .doc
+        .pages()
+        .get(idx)
+        .map_err(|_| PdfError::InvalidPage(page_index))?;
+
+    let pw = page.width().value.max(1.0);
+    let ph = page.height().value.max(1.0);
+
+    let text = page
+        .text()
+        .map_err(|e| PdfError::Pdfium(format!("{e:?}")))?;
+
+    let mut chars_out = Vec::new();
+    for ch in text.chars().iter() {
+        let Some(unicode) = ch.unicode_char() else {
+            continue;
+        };
+        if let Ok(bounds) = ch.loose_bounds() {
+            let left = (bounds.left().value / pw).clamp(0.0, 1.0);
+            let right = (bounds.right().value / pw).clamp(0.0, 1.0);
+            let top = (1.0 - (bounds.top().value / ph)).clamp(0.0, 1.0);
+            let bottom = (1.0 - (bounds.bottom().value / ph)).clamp(0.0, 1.0);
+            chars_out.push(TextCharRect {
+                ch: unicode.to_string(),
+                left,
+                top,
+                right,
+                bottom,
+            });
+        }
+    }
+
+    Ok(chars_out)
+}
+
+fn handle_bookmarks(
+    docs: &HashMap<String, OpenDoc>,
+    doc_id: &str,
+) -> Result<Vec<BookmarkNode>, PdfError> {
+    let open = docs
+        .get(doc_id)
+        .ok_or_else(|| PdfError::DocumentNotFound(doc_id.to_string()))?;
+
+    fn collect_sibling(bookmark: PdfBookmark<'_>) -> Vec<BookmarkNode> {
+        let mut nodes = Vec::new();
+        let mut current = Some(bookmark);
+        while let Some(bm) = current {
+            let title = bm.title().unwrap_or_else(|| "Sin título".to_string());
+            let page_index = bm
+                .destination()
+                .and_then(|d| d.page_index().ok())
+                .map(|i| i as u32);
+            let children = bm
+                .first_child()
+                .map(collect_sibling)
+                .unwrap_or_default();
+
+            nodes.push(BookmarkNode {
+                title,
+                page_index,
+                children,
+            });
+            current = bm.next_sibling();
+        }
+        nodes
+    }
+
+    let roots = open
+        .doc
+        .bookmarks()
+        .root()
+        .map(collect_sibling)
+        .unwrap_or_default();
+    Ok(roots)
+}
+
+fn handle_search(
+    docs: &HashMap<String, OpenDoc>,
+    doc_id: &str,
+    query: &str,
+    case_sensitive: bool,
+) -> Result<Vec<SearchMatch>, PdfError> {
+    let open = docs
+        .get(doc_id)
+        .ok_or_else(|| PdfError::DocumentNotFound(doc_id.to_string()))?;
+
+    let q = query.trim();
+    if q.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    let mut options = PdfSearchOptions::new();
+    if case_sensitive {
+        options = options.match_case(true);
+    }
+
+    let mut matches = Vec::new();
+    for (page_idx, page) in open.doc.pages().iter().enumerate() {
+        let pw = page.width().value.max(1.0);
+        let ph = page.height().value.max(1.0);
+        let Ok(page_text) = page.text() else {
+            continue;
+        };
+        let Ok(search) = page_text.search(q, &options) else {
+            continue;
+        };
+
+        for segments in search.iter(PdfSearchDirection::SearchForward) {
+            let mut rects = Vec::new();
+            let mut snippet = String::new();
+            for seg in segments.iter() {
+                snippet.push_str(&seg.text());
+                let b = seg.bounds();
+                rects.push(NormalizedRect {
+                    left: (b.left().value / pw).clamp(0.0, 1.0),
+                    right: (b.right().value / pw).clamp(0.0, 1.0),
+                    top: (1.0 - (b.top().value / ph)).clamp(0.0, 1.0),
+                    bottom: (1.0 - (b.bottom().value / ph)).clamp(0.0, 1.0),
+                });
+            }
+            if !rects.is_empty() {
+                matches.push(SearchMatch {
+                    page_index: page_idx as u32,
+                    snippet,
+                    rects,
+                });
+            }
+        }
+    }
+
+    Ok(matches)
+}
+
+fn handle_rotate(
+    docs: &mut HashMap<String, OpenDoc>,
+    cache: &mut RenderCache,
+    doc_id: &str,
+    pages: &[u32],
+    degrees: i16,
+) -> Result<DocumentInfo, PdfError> {
+    let open = docs
+        .get_mut(doc_id)
+        .ok_or_else(|| PdfError::DocumentNotFound(doc_id.to_string()))?;
+
+    for &p in pages {
+        let idx = u16::try_from(p).map_err(|_| PdfError::InvalidPage(p))?;
+        let mut page = open
+            .doc
+            .pages()
+            .get(idx)
+            .map_err(|_| PdfError::InvalidPage(p))?;
+
+        let cur = match page.rotation() {
+            Ok(PdfPageRenderRotation::Degrees90) => 90,
+            Ok(PdfPageRenderRotation::Degrees180) => 180,
+            Ok(PdfPageRenderRotation::Degrees270) => 270,
+            _ => 0,
+        };
+        let next = ((cur + degrees).rem_euclid(360)) as i16;
+        let rot = match next {
+            90 => PdfPageRenderRotation::Degrees90,
+            180 => PdfPageRenderRotation::Degrees180,
+            270 => PdfPageRenderRotation::Degrees270,
+            _ => PdfPageRenderRotation::None,
+        };
+        page.set_rotation(rot);
+    }
+
+    open.revision += 1;
+    cache.invalidate_doc(doc_id);
+    Ok(build_doc_info(doc_id, open))
+}
+
+fn handle_delete(
+    docs: &mut HashMap<String, OpenDoc>,
+    cache: &mut RenderCache,
+    doc_id: &str,
+    pages: &[u32],
+) -> Result<DocumentInfo, PdfError> {
+    let open = docs
+        .get_mut(doc_id)
+        .ok_or_else(|| PdfError::DocumentNotFound(doc_id.to_string()))?;
+
+    let mut sorted = pages.to_vec();
+    sorted.sort_unstable();
+    sorted.dedup();
+    sorted.reverse();
+
+    for p in sorted {
+        if open.doc.pages().len() <= 1 {
+            return Err(PdfError::Pdfium(
+                "No se puede eliminar la última página del documento".to_string(),
+            ));
+        }
+        let idx = u16::try_from(p).map_err(|_| PdfError::InvalidPage(p))?;
+        let page = open
+            .doc
+            .pages()
+            .get(idx)
+            .map_err(|_| PdfError::InvalidPage(p))?;
+        page.delete()
+            .map_err(|e| PdfError::Pdfium(format!("{e:?}")))?;
+    }
+
+    open.revision += 1;
+    cache.invalidate_doc(doc_id);
+    Ok(build_doc_info(doc_id, open))
+}
+
+fn handle_insert_blank(
+    docs: &mut HashMap<String, OpenDoc>,
+    cache: &mut RenderCache,
+    doc_id: &str,
+    at_index: u32,
+    width_pt: f32,
+    height_pt: f32,
+) -> Result<DocumentInfo, PdfError> {
+    let open = docs
+        .get_mut(doc_id)
+        .ok_or_else(|| PdfError::DocumentNotFound(doc_id.to_string()))?;
+
+    let len = open.doc.pages().len();
+    let idx = (at_index as u16).min(len);
+    open.doc
+        .pages_mut()
+        .create_page_at_index(
+            PdfPagePaperSize::Custom(PdfPoints::new(width_pt), PdfPoints::new(height_pt)),
+            idx,
+        )
+        .map_err(|e| PdfError::Pdfium(format!("{e:?}")))?;
+
+    open.revision += 1;
+    cache.invalidate_doc(doc_id);
+    Ok(build_doc_info(doc_id, open))
+}
+
+fn handle_reorder(
+    pdfium: &'static Pdfium,
+    docs: &mut HashMap<String, OpenDoc>,
+    cache: &mut RenderCache,
+    doc_id: &str,
+    from_index: u32,
+    to_index: u32,
+) -> Result<DocumentInfo, PdfError> {
+    let open = docs
+        .get_mut(doc_id)
+        .ok_or_else(|| PdfError::DocumentNotFound(doc_id.to_string()))?;
+
+    let len = open.doc.pages().len() as u32;
+    if from_index >= len || to_index >= len {
+        return Err(PdfError::InvalidPage(from_index.max(to_index)));
+    }
+    if from_index != to_index {
+        let mut temp_doc = pdfium
+            .create_new_pdf()
+            .map_err(|e| PdfError::Pdfium(format!("{e:?}")))?;
+        temp_doc
+            .pages_mut()
+            .copy_page_from_document(&open.doc, from_index as u16, 0)
+            .map_err(|e| PdfError::Pdfium(format!("{e:?}")))?;
+        let page = open
+            .doc
+            .pages()
+            .get(from_index as u16)
+            .map_err(|_| PdfError::InvalidPage(from_index))?;
+        page.delete()
+            .map_err(|e| PdfError::Pdfium(format!("{e:?}")))?;
+        open.doc
+            .pages_mut()
+            .copy_page_from_document(&temp_doc, 0, to_index as u16)
+            .map_err(|e| PdfError::Pdfium(format!("{e:?}")))?;
+
+        open.revision += 1;
+        cache.invalidate_doc(doc_id);
+    }
+
+    Ok(build_doc_info(doc_id, open))
+}
+
+fn handle_extract(
+    pdfium: &'static Pdfium,
+    docs: &HashMap<String, OpenDoc>,
+    doc_id: &str,
+    pages: &[u32],
+    output_path: &str,
+) -> Result<(), PdfError> {
+    let open = docs
+        .get(doc_id)
+        .ok_or_else(|| PdfError::DocumentNotFound(doc_id.to_string()))?;
+
+    let mut out_doc = pdfium
+        .create_new_pdf()
+        .map_err(|e| PdfError::Pdfium(format!("{e:?}")))?;
+
+    for &p in pages {
+        let idx = u16::try_from(p).map_err(|_| PdfError::InvalidPage(p))?;
+        let dest_idx = out_doc.pages().len();
+        out_doc
+            .pages_mut()
+            .copy_page_from_document(&open.doc, idx, dest_idx)
+            .map_err(|e| PdfError::Pdfium(format!("{e:?}")))?;
+    }
+
+    out_doc
+        .save_to_file(output_path)
+        .map_err(|e| PdfError::Pdfium(format!("{e:?}")))?;
+    Ok(())
+}
+
+fn handle_merge(
+    pdfium: &'static Pdfium,
+    paths: &[String],
+    output_path: &str,
+) -> Result<(), PdfError> {
+    let mut out_doc = pdfium
+        .create_new_pdf()
+        .map_err(|e| PdfError::Pdfium(format!("{e:?}")))?;
+
+    for path in paths {
+        let src = pdfium
+            .load_pdf_from_file(path, None)
+            .map_err(|e| PdfError::OpenFailed(format!("{path}: {e:?}")))?;
+        out_doc
+            .pages_mut()
+            .append(&src)
+            .map_err(|e| PdfError::Pdfium(format!("{e:?}")))?;
+    }
+
+    out_doc
+        .save_to_file(output_path)
+        .map_err(|e| PdfError::Pdfium(format!("{e:?}")))?;
+    Ok(())
+}
+
+fn handle_extract_paragraphs(
+    docs: &HashMap<String, OpenDoc>,
+    doc_id: &str,
+    page_index: u32,
+) -> Result<Vec<EditableParagraph>, PdfError> {
+    let open = docs
+        .get(doc_id)
+        .ok_or_else(|| PdfError::DocumentNotFound(doc_id.to_string()))?;
+    let idx = u16::try_from(page_index).map_err(|_| PdfError::InvalidPage(page_index))?;
+    let page = open
+        .doc
+        .pages()
+        .get(idx)
+        .map_err(|_| PdfError::InvalidPage(page_index))?;
+
+    extract_paragraphs_from_page(&page)
+}
+
+fn handle_apply_paragraph_edit(
+    docs: &mut HashMap<String, OpenDoc>,
+    cache: &mut RenderCache,
+    doc_id: &str,
+    page_index: u32,
+    edit: &ParagraphEditRequest,
+) -> Result<DocumentInfo, PdfError> {
+    let open = docs
+        .get_mut(doc_id)
+        .ok_or_else(|| PdfError::DocumentNotFound(doc_id.to_string()))?;
+
+    apply_paragraph_edit_on_doc(&mut open.doc, page_index, edit)?;
+    open.revision += 1;
+    cache.invalidate_doc(doc_id);
+    Ok(build_doc_info(doc_id, open))
+}
+
+fn handle_apply_redactions(
+    docs: &mut HashMap<String, OpenDoc>,
+    cache: &mut RenderCache,
+    doc_id: &str,
+    page_index: u32,
+    areas: &[RectPt],
+) -> Result<DocumentInfo, PdfError> {
+    let open = docs
+        .get_mut(doc_id)
+        .ok_or_else(|| PdfError::DocumentNotFound(doc_id.to_string()))?;
+
+    let idx = u16::try_from(page_index).map_err(|_| PdfError::InvalidPage(page_index))?;
+    {
+        let mut page = open
+            .doc
+            .pages()
+            .get(idx)
+            .map_err(|_| PdfError::InvalidPage(page_index))?;
+        apply_redactions_on_page(&mut page, areas)?;
+    }
+
+    open.revision += 1;
+    cache.invalidate_doc(doc_id);
+    Ok(build_doc_info(doc_id, open))
+}
