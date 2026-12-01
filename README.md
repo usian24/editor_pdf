@@ -25,18 +25,18 @@
 
 ## Tabla de contenidos
 
-- [Características principales](#-características-principales)
-- [Arquitectura del sistema](#-arquitectura-del-sistema)
-- [Estructura del proyecto](#-estructura-del-proyecto)
-- [Referencia de comandos IPC (Tauri)](#-referencia-de-comandos-ipc-tauri)
-- [Atajos de teclado](#-atajos-de-teclado)
-- [Requisitos y desarrollo local](#-requisitos-y-desarrollo-local)
-- [Compilación y distribución](#-compilación-y-distribución)
-- [Documentación adicional](#-documentación-adicional)
+- [Características principales](#caracter%C3%ADsticas-principales)
+- [Arquitectura del sistema](#arquitectura-del-sistema)
+- [Estructura del proyecto](#estructura-del-proyecto)
+- [Referencia de comandos IPC (Tauri)](#referencia-de-comandos-ipc-tauri)
+- [Atajos de teclado](#atajos-de-teclado)
+- [Requisitos y desarrollo local](#requisitos-y-desarrollo-local)
+- [Compilación y distribución](#compilaci%C3%B3n-y-distribuci%C3%B3n)
+- [Documentación adicional](#documentaci%C3%B3n-adicional)
 
 ---
 
-## ✨ Características principales
+## Características principales
 
 ### 1. Edición directa de texto estilo Canva / Word
 - **Detección inteligente de bloques y tablas:** `text_reflow.rs` agrupa segmentos de texto respetando separaciones reales en tablas (`in_table_cell`) y detectando líneas individuales vs. párrafos multilínea.
@@ -79,7 +79,7 @@
 
 ---
 
-## 🏗 Arquitectura del sistema
+## Arquitectura del sistema
 
 PDFium (`FPDF_*`) no es *thread-safe* para llamadas concurrentes arbitrarias sobre un mismo documento. Para garantizar estabilidad absoluta y cero bloqueos en la interfaz, **Scarlet PDF** aísla todas las operaciones PDF en un único hilo worker propietario (`pdfium-worker`), mientras la UI gestiona capas sincronizadas sobre cada página.
 
@@ -128,7 +128,7 @@ En Windows, `init_pdfium()` ([worker.rs](src-tauri/src/pdf_engine/worker.rs)) bu
 
 ---
 
-## 📁 Estructura del proyecto
+## Estructura del proyecto
 
 ```text
 d:\EDITOR_PDF
@@ -166,7 +166,7 @@ d:\EDITOR_PDF
 
 ---
 
-## 🔌 Referencia de comandos IPC (Tauri)
+## Referencia de comandos IPC (Tauri)
 
 Todos los comandos registrados en `tauri::generate_handler!` ([src-tauri/src/lib.rs](src-tauri/src/lib.rs)):
 
@@ -180,7 +180,7 @@ Todos los comandos registrados en `tauri::generate_handler!` ([src-tauri/src/lib
 
 ---
 
-## ⌨️ Atajos de teclado
+## Atajos de teclado
 
 | Atajo | Acción |
 | :--- | :--- |
@@ -198,7 +198,7 @@ Todos los comandos registrados en `tauri::generate_handler!` ([src-tauri/src/lib
 
 ---
 
-## 🛠 Requisitos y desarrollo local
+## Requisitos y desarrollo local
 
 ### Prerrequisitos (Windows x64)
 1. **Node.js** `18+` y `npm`
@@ -224,7 +224,7 @@ cargo test --manifest-path src-tauri/Cargo.toml --lib
 
 ---
 
-## 📦 Compilación y distribución
+## Compilación y distribución
 
 ```powershell
 # Generar ejecutable portable autocontenido + instalador NSIS
@@ -239,11 +239,11 @@ Al finalizar se generan ambos entregables en `src-tauri/target/release/`:
 | **Ejecutable portable único** | `src-tauri/target/release/editor-pdf.exe` | Binario optimizado (`opt-level = "s"`, `lto = true`, `strip = true`) con `pdfium.dll` embebido; funciona ejecutándolo directamente en cualquier carpeta. |
 
 > [!TIP]
-> Si modificas los vectores del logotipo en [src/ui/icons.ts](src/ui/icons.ts), regenera los activos nativos ejecutando `npx tauri icon <ruta-al-png-1024px>`. El archivo [src-tauri/build.rs](src-tauri/build.rs) vigila `icons/icon.ico` y los PNGs para que Cargo recompense automáticamente el recurso embebido del `.exe`.
+> Si modificas los vectores del logotipo en [src/ui/icons.ts](src/ui/icons.ts), regenera los activos nativos ejecutando `npx tauri icon <ruta-al-png-1024px>`. El archivo [src-tauri/build.rs](src-tauri/build.rs) vigila `icons/icon.ico` y los PNGs para que Cargo recompile automáticamente el recurso embebido del `.exe`.
 
 ---
 
-## 📚 Documentación adicional
+## Documentación adicional
 
 Consulta los documentos de diseño y especificación técnica en `docs/`:
 
