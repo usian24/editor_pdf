@@ -32,3 +32,17 @@ pub async fn get_page_text_layout(
 ) -> Result<Vec<TextCharRect>, PdfError> {
     engine.get_page_text_layout(doc_id, page_index).await
 }
+
+#[tauri::command]
+pub async fn render_page_excluding(
+    engine: State<'_, PdfEngineHandle>,
+    doc_id: String,
+    page_index: u32,
+    width_px: u32,
+    hidden_object_indices: Vec<u32>,
+) -> Result<Response, PdfError> {
+    let png_bytes = engine
+        .render_page_excluding(doc_id, page_index, width_px, hidden_object_indices)
+        .await?;
+    Ok(Response::new(png_bytes))
+}

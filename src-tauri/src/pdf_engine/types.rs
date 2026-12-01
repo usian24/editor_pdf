@@ -134,4 +134,6 @@ pub struct ParagraphEditRequest {
     pub is_bold: bool,
     pub is_italic: bool,
     pub color_hex: String,
+    #[serde(default)]
+    pub align: Option<String>,
 }

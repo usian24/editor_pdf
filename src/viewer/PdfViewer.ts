@@ -2,6 +2,7 @@ import {
   applyParagraphEdit,
   extractEditableParagraphs,
   getPageTextLayout,
+  renderPageExcludingPng,
   renderPagePng,
   type EditableParagraph,
   type PageDimension,
@@ -12,8 +13,18 @@ import { store, type TabSession, type ToolMode } from "../state/appState";
 
 const PT_TO_PX = 96 / 72;
 
+interface ActiveInlineEdit {
+  paraId: string;
+  slot: HTMLElement;
+  pageIndex: number;
+  textarea: HTMLTextAreaElement;
+  cancel: () => void;
+  commit: () => Promise<void>;
+}
+
 export class PdfViewer {
   private container: HTMLElement;
+  private ribbonGroup: HTMLElement;
   private observer: IntersectionObserver | null = null;
   private slotUrls = new Map<number, string>();
   private renderedKeys = new Map<number, string>();
@@ -21,11 +32,16 @@ export class PdfViewer {
   private paraCache = new Map<number, EditableParagraph[]>();
   private activeDocKey = "";
   private currentToolMode: ToolMode = "select";
+  private activeEdit: ActiveInlineEdit | null = null;
+  private isOpeningEditor = false;
+  private interactingWithRibbon = false;
+  private measureCanvas = document.createElement("canvas");
   private isGrabbing = false;
   private grabStart = { x: 0, y: 0, scrollLeft: 0, scrollTop: 0 };
 
-  constructor(container: HTMLElement) {
+  constructor(container: HTMLElement, ribbonGroup: HTMLElement) {
     this.container = container;
+    this.ribbonGroup = ribbonGroup;
     this.bindEvents();
   }
 
@@ -157,6 +173,7 @@ export class PdfViewer {
   }
 
   private clearSlots(): void {
+    this.dismissActiveEdit();
     this.observer?.disconnect();
     this.observer = null;
     for (const url of this.slotUrls.values()) {
@@ -168,6 +185,15 @@ export class PdfViewer {
     this.paraCache.clear();
     this.activeDocKey = "";
     this.container.innerHTML = "";
+  }
+
+  private dismissActiveEdit(): void {
+    if (!this.activeEdit) return;
+    this.activeEdit.restoreImg();
+    this.activeEdit.textarea.remove();
+    this.activeEdit = null;
+    this.formatBar.style.display = "none";
+    this.formatBar.innerHTML = "";
   }
 
   private buildSlots(tab: TabSession, zoom: number): void {
@@ -196,6 +222,14 @@ export class PdfViewer {
 
       const editLayer = document.createElement("div");
       editLayer.className = "pdf-edit-layer";
+
+      // Double-click any word directly on the page (even from Select mode) to edit inline!
+      slot.addEventListener("dblclick", (e) => {
+        if (this.currentToolMode === "hand") return;
+        const activeTab = store.getActiveTab();
+        if (!activeTab) return;
+        void this.handleDirectDoubleClick(slot, activeTab, page.index, e);
+      });
 
       slot.append(img, searchLayer, textLayer, editLayer);
       frag.appendChild(slot);
@@ -291,6 +325,9 @@ export class PdfViewer {
 
   private updateEditLayersVisibility(tab: TabSession): void {
     const isEdit = this.currentToolMode === "edit-text";
+    if (!isEdit) {
+      this.dismissActiveEdit();
+    }
     const slots = this.container.querySelectorAll<HTMLElement>(".pdf-page-slot");
     slots.forEach((slot) => {
       const editLayer = slot.querySelector<HTMLElement>(".pdf-edit-layer");
@@ -313,6 +350,45 @@ export class PdfViewer {
     });
   }
 
+  private async handleDirectDoubleClick(
+    slot: HTMLElement,
+    tab: TabSession,
+    pageIndex: number,
+    event: MouseEvent
+  ): Promise<void> {
+    const rect = slot.getBoundingClientRect();
+    const normX = (event.clientX - rect.left) / Math.max(1, rect.width);
+    const normY = (event.clientY - rect.top) / Math.max(1, rect.height);
+
+    let paragraphs = this.paraCache.get(pageIndex);
+    if (!paragraphs) {
+      paragraphs = await extractEditableParagraphs(tab.doc.docId, pageIndex);
+      this.paraCache.set(pageIndex, paragraphs);
+    }
+
+    const hit = paragraphs.find(
+      (p) =>
+        normX >= p.normBounds.left - 0.01 &&
+        normX <= p.normBounds.right + 0.01 &&
+        normY >= p.normBounds.top - 0.01 &&
+        normY <= p.normBounds.bottom + 0.01
+    );
+    if (!hit) return;
+
+    if (this.currentToolMode !== "edit-text") {
+      store.update((draft) => {
+        draft.toolMode = "edit-text";
+        draft.statusMessage =
+          "Edición directa: escribe ahí mismo (Enter aplica · Esc cancela)";
+      });
+    }
+
+    const editLayer = slot.querySelector<HTMLElement>(".pdf-edit-layer");
+    if (editLayer) {
+      await this.openInlineEditor(editLayer, slot, tab, pageIndex, hit, event, true);
+    }
+  }
+
   private async ensureEditableParagraphs(
     slot: HTMLElement,
     tab: TabSession,
@@ -333,7 +409,7 @@ export class PdfViewer {
     }
 
     if (this.currentToolMode !== "edit-text") return;
-    if (editLayer.querySelector(".fluid-editor-wrap")) return;
+    if (editLayer.querySelector(".inline-pdf-editor")) return;
 
     editLayer.innerHTML = "";
     for (const para of paragraphs) {
@@ -343,10 +419,14 @@ export class PdfViewer {
       hit.style.top = `${(para.normBounds.top * 100).toFixed(3)}%`;
       hit.style.width = `${Math.max(1.5, (para.normBounds.right - para.normBounds.left) * 100).toFixed(3)}%`;
       hit.style.height = `${Math.max(1.2, (para.normBounds.bottom - para.normBounds.top) * 100).toFixed(3)}%`;
-      hit.title = "Haz clic para editar este párrafo de corrido";
+      hit.title = "Clic o doble clic para editar aquí mismo";
       hit.addEventListener("click", (e) => {
         e.stopPropagation();
-        this.openFluidParagraphEditor(editLayer, slot, tab, pageIndex, para);
+        void this.openInlineEditor(editLayer, slot, tab, pageIndex, para, e, false);
+      });
+      hit.addEventListener("dblclick", (e) => {
+        e.stopPropagation();
+        void this.openInlineEditor(editLayer, slot, tab, pageIndex, para, e, true);
       });
       editLayer.appendChild(hit);
     }
@@ -363,15 +443,60 @@ export class PdfViewer {
     return 'Arial, "Segoe UI", sans-serif';
   }
 
-  private openFluidParagraphEditor(
+  private findCharOffsetAtPoint(
+    text: string,
+    clickOffsetX: number,
+    fontCss: string
+  ): number {
+    const ctx = this.measureCanvas.getContext("2d");
+    if (!ctx || clickOffsetX <= 0) return 0;
+    ctx.font = fontCss;
+    let bestIdx = text.length;
+    let bestDiff = Infinity;
+    for (let i = 0; i <= text.length; i++) {
+      const w = ctx.measureText(text.slice(0, i)).width;
+      const diff = Math.abs(w - clickOffsetX);
+      if (diff < bestDiff) {
+        bestDiff = diff;
+        bestIdx = i;
+      }
+    }
+    return bestIdx;
+  }
+
+  private getWordRangeAt(text: string, index: number): [number, number] {
+    if (!text) return [0, 0];
+    const clamped = Math.min(Math.max(0, index), text.length - 1);
+    const isWordChar = (ch: string) => /[\p{L}\p{N}_-]/u.test(ch);
+    let start = clamped;
+    let end = clamped + 1;
+    if (isWordChar(text[clamped])) {
+      while (start > 0 && isWordChar(text[start - 1])) start--;
+      while (end < text.length && isWordChar(text[end])) end++;
+    } else {
+      while (start > 0 && !/\s/.test(text[start - 1])) start--;
+      while (end < text.length && !/\s/.test(text[end])) end++;
+    }
+    return [start, end];
+  }
+
+  private async openInlineEditor(
     editLayer: HTMLElement,
     slot: HTMLElement,
     tab: TabSession,
     pageIndex: number,
-    para: EditableParagraph
-  ): void {
-    // Remove any existing open editor first
-    editLayer.querySelectorAll(".fluid-editor-wrap").forEach((el) => el.remove());
+    para: EditableParagraph,
+    clickEvent: MouseEvent,
+    selectWord: boolean
+  ): Promise<void> {
+    if (this.activeEdit) {
+      const prev = this.activeEdit;
+      if (prev.textarea.value !== para.text) {
+        await prev.commit();
+      } else {
+        this.dismissActiveEdit();
+      }
+    }
 
     const pageDim = tab.doc.pages[pageIndex];
     if (!pageDim) return;
@@ -381,49 +506,85 @@ export class PdfViewer {
     let isBold = para.isBold;
     let isItalic = para.isItalic;
     let colorHex = para.colorHex;
+    let dirty = false;
 
-    const wrap = document.createElement("div");
-    wrap.className = "fluid-editor-wrap";
-    wrap.style.left = `${(para.boundsPt.left * pxPerPt - 4).toFixed(1)}px`;
-    wrap.style.top = `${((pageDim.heightPt - para.boundsPt.top) * pxPerPt - 4).toFixed(1)}px`;
-    wrap.style.width = `${Math.max(120, para.maxWidthPt * pxPerPt + 12).toFixed(1)}px`;
+    const img = slot.querySelector<HTMLImageElement>(".pdf-page-img");
+    const originalSrc = img?.src ?? "";
+    let tempMaskUrl: string | null = null;
+    let cancelled = false;
 
-    const bar = document.createElement("div");
-    bar.className = "fluid-editor-bar";
-    bar.innerHTML = `
-      <button type="button" data-act="smaller" title="Reducir tamaño">A-</button>
-      <span data-act="sizeLabel" style="font-size:11px;color:var(--text-secondary);min-width:34px;text-align:center;">${Math.round(fontSizePt)}pt</span>
-      <button type="button" data-act="larger" title="Aumentar tamaño">A+</button>
-      <button type="button" data-act="bold" class="${isBold ? "active" : ""}" title="Negrita"><b>B</b></button>
-      <button type="button" data-act="italic" class="${isItalic ? "active" : ""}" title="Cursiva"><i>I</i></button>
-      <input type="color" data-act="color" value="${colorHex}" style="width:24px;height:22px;border:none;background:none;cursor:pointer;" title="Color del texto" />
-      <button type="button" data-act="confirm" class="confirm" title="Aplicar cambios (Ctrl+Enter)">✓ Aplicar</button>
-      <button type="button" data-act="cancel" title="Cancelar (Esc)">✕</button>
-    `;
+    const restoreImg = () => {
+      if (img && originalSrc) {
+        img.src = originalSrc;
+      }
+      if (tempMaskUrl) {
+        URL.revokeObjectURL(tempMaskUrl);
+        tempMaskUrl = null;
+      }
+    };
+
+    // Render clean background excluding ONLY the PDF text objects being edited (keeps all table borders intact!)
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const targetWidth = Math.round(pageDim.widthPt * PT_TO_PX * tab.zoom * dpr);
+    void renderPageExcludingPng(tab.doc.docId, pageIndex, targetWidth, para.objectIndices)
+      .then((blob) => {
+        if (cancelled || !img) return;
+        tempMaskUrl = URL.createObjectURL(blob);
+        img.src = tempMaskUrl;
+      })
+      .catch((err) => console.error("Exclude render error:", err));
 
     const textarea = document.createElement("textarea");
-    textarea.className = "fluid-editor-textarea";
+    textarea.className = "inline-pdf-editor";
     textarea.value = para.text;
+    textarea.spellcheck = false;
+
+    const leftPx = para.boundsPt.left * pxPerPt;
+    const topPx = (pageDim.heightPt - para.boundsPt.top) * pxPerPt;
+    const widthPx = Math.max(48, para.maxWidthPt * pxPerPt);
+
+    textarea.style.left = `${leftPx.toFixed(1)}px`;
+    textarea.style.top = `${topPx.toFixed(1)}px`;
+    textarea.style.width = `${widthPx.toFixed(1)}px`;
 
     const syncStyle = () => {
-      textarea.style.fontSize = `${(fontSizePt * pxPerPt).toFixed(2)}px`;
+      const fontPx = fontSizePt * pxPerPt;
+      textarea.style.fontSize = `${fontPx.toFixed(2)}px`;
       textarea.style.lineHeight = `${(para.lineHeightPt * pxPerPt).toFixed(2)}px`;
       textarea.style.fontFamily = this.mapCssFontFamily(para.fontName);
       textarea.style.fontWeight = isBold ? "700" : "400";
       textarea.style.fontStyle = isItalic ? "italic" : "normal";
       textarea.style.color = colorHex;
       textarea.style.height = "auto";
-      textarea.style.height = `${Math.max(textarea.scrollHeight, fontSizePt * pxPerPt * 1.3)}px`;
+      textarea.style.height = `${Math.max(textarea.scrollHeight, fontPx * 1.25)}px`;
     };
 
     const commit = async () => {
-      const boxWidthPt = Math.max(40, (wrap.clientWidth - 12) / pxPerPt);
+      if (cancelled) return;
+      cancelled = true;
+      const newText = textarea.value;
+      const unchanged =
+        newText === para.text &&
+        fontSizePt === para.fontSizePt &&
+        isBold === para.isBold &&
+        isItalic === para.isItalic &&
+        colorHex === para.colorHex;
+
+      if (unchanged) {
+        restoreImg();
+        textarea.remove();
+        this.activeEdit = null;
+        this.formatBar.style.display = "none";
+        this.formatBar.innerHTML = "";
+        return;
+      }
+
       try {
         const updatedDoc = await applyParagraphEdit(tab.doc.docId, pageIndex, {
           objectIndices: para.objectIndices,
-          newText: textarea.value,
+          newText,
           boundsPt: para.boundsPt,
-          maxWidthPt: boxWidthPt,
+          maxWidthPt: para.maxWidthPt,
           fontSizePt,
           lineHeightPt: para.lineHeightPt * (fontSizePt / para.fontSizePt),
           fontName: para.fontName,
@@ -431,16 +592,24 @@ export class PdfViewer {
           isItalic,
           colorHex,
         });
-        wrap.remove();
+        if (tempMaskUrl) {
+          URL.revokeObjectURL(tempMaskUrl);
+          tempMaskUrl = null;
+        }
+        textarea.remove();
+        this.activeEdit = null;
+        this.formatBar.style.display = "none";
+        this.formatBar.innerHTML = "";
         store.update((draft) => {
           const target = draft.tabs.find((t) => t.doc.docId === tab.doc.docId);
           if (target) {
             target.doc = updatedDoc;
             target.dirty = true;
-            draft.statusMessage = "Texto actualizado correctamente";
+            draft.statusMessage = "Texto actualizado";
           }
         });
       } catch (err) {
+        cancelled = false;
         console.error("Failed to apply paragraph edit:", err);
         store.update((draft) => {
           draft.statusMessage = `Error al editar texto: ${String(err)}`;
@@ -448,56 +617,116 @@ export class PdfViewer {
       }
     };
 
-    bar.addEventListener("mousedown", (e) => e.stopPropagation());
-    bar.addEventListener("click", (e) => {
+    const cancel = () => {
+      cancelled = true;
+      restoreImg();
+      textarea.remove();
+      this.activeEdit = null;
+      this.formatBar.style.display = "none";
+      this.formatBar.innerHTML = "";
+    };
+
+    // Show formatting controls cleanly in the top sub-bar (never covering PDF content!)
+    this.formatBar.style.display = "flex";
+    this.formatBar.innerHTML = `
+      <span style="color:var(--text-secondary);">Editando texto:</span>
+      <button type="button" data-act="smaller" title="Reducir tamaño">A-</button>
+      <span data-act="sizeLabel" style="min-width:34px;text-align:center;">${Math.round(fontSizePt)}pt</span>
+      <button type="button" data-act="larger" title="Aumentar tamaño">A+</button>
+      <button type="button" data-act="bold" class="${isBold ? "active" : ""}" title="Negrita"><b>B</b></button>
+      <button type="button" data-act="italic" class="${isItalic ? "active" : ""}" title="Cursiva"><i>I</i></button>
+      <input type="color" data-act="color" value="${colorHex}" style="width:24px;height:22px;border:none;background:none;cursor:pointer;" title="Color del texto" />
+      <button type="button" data-act="confirm" class="confirm" title="Aplicar (Enter / Ctrl+Enter)">✓ Aplicar</button>
+      <button type="button" data-act="cancel" title="Cancelar (Esc)">✕ Cancelar</button>
+    `;
+
+    this.formatBar.onmousedown = (e) => e.preventDefault();
+    this.formatBar.onclick = (e) => {
       const btn = (e.target as HTMLElement).closest("[data-act]") as HTMLElement | null;
       if (!btn) return;
       const act = btn.dataset.act;
       if (act === "smaller") {
         fontSizePt = Math.max(6, fontSizePt - 1);
-        bar.querySelector("[data-act='sizeLabel']")!.textContent = `${Math.round(fontSizePt)}pt`;
+        dirty = true;
+        this.formatBar.querySelector("[data-act='sizeLabel']")!.textContent = `${Math.round(fontSizePt)}pt`;
         syncStyle();
       } else if (act === "larger") {
         fontSizePt = Math.min(96, fontSizePt + 1);
-        bar.querySelector("[data-act='sizeLabel']")!.textContent = `${Math.round(fontSizePt)}pt`;
+        dirty = true;
+        this.formatBar.querySelector("[data-act='sizeLabel']")!.textContent = `${Math.round(fontSizePt)}pt`;
         syncStyle();
       } else if (act === "bold") {
         isBold = !isBold;
+        dirty = true;
         btn.classList.toggle("active", isBold);
         syncStyle();
       } else if (act === "italic") {
         isItalic = !isItalic;
+        dirty = true;
         btn.classList.toggle("active", isItalic);
         syncStyle();
       } else if (act === "confirm") {
         void commit();
       } else if (act === "cancel") {
-        wrap.remove();
+        cancel();
       }
-    });
+    };
 
-    const colorInput = bar.querySelector<HTMLInputElement>("[data-act='color']")!;
-    colorInput.addEventListener("input", () => {
+    const colorInput = this.formatBar.querySelector<HTMLInputElement>("[data-act='color']")!;
+    colorInput.oninput = () => {
       colorHex = colorInput.value;
+      dirty = true;
+      syncStyle();
+    };
+
+    textarea.addEventListener("input", () => {
+      dirty = true;
       syncStyle();
     });
 
-    textarea.addEventListener("input", syncStyle);
+    const isSingleLine = !para.text.includes("\n") && para.boundsPt.top - para.boundsPt.bottom < para.fontSizePt * 1.9;
     textarea.addEventListener("keydown", (e) => {
       e.stopPropagation();
-      if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
+      if (e.key === "Escape") {
+        e.preventDefault();
+        cancel();
+      } else if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
         e.preventDefault();
         void commit();
-      } else if (e.key === "Escape") {
+      } else if (e.key === "Enter" && isSingleLine && !e.shiftKey) {
         e.preventDefault();
-        wrap.remove();
+        void commit();
       }
     });
 
-    wrap.append(bar, textarea);
-    editLayer.appendChild(wrap);
+    textarea.addEventListener("blur", () => {
+      window.setTimeout(() => {
+        if (cancelled) return;
+        if (dirty || textarea.value !== para.text) {
+          void commit();
+        } else {
+          cancel();
+        }
+      }, 120);
+    });
+
+    editLayer.appendChild(textarea);
     syncStyle();
+    this.activeEdit = { slot, pageIndex, textarea, restoreImg, commit };
+
+    // Place cursor right at clicked character or select clicked word
+    const slotRect = slot.getBoundingClientRect();
+    const relX = clickEvent.clientX - (slotRect.left + leftPx);
+    const fontCss = `${isItalic ? "italic " : ""}${isBold ? "700 " : "400 "}${(fontSizePt * pxPerPt).toFixed(2)}px ${this.mapCssFontFamily(para.fontName)}`;
+    const charOffset = this.findCharOffsetAtPoint(para.text, relX, fontCss);
+
     textarea.focus();
+    if (selectWord) {
+      const [ws, we] = this.getWordRangeAt(para.text, charOffset);
+      textarea.setSelectionRange(ws, we);
+    } else {
+      textarea.setSelectionRange(charOffset, charOffset);
+    }
   }
 
   private renderTextLayer(layer: HTMLElement, chars: TextCharRect[]): void {

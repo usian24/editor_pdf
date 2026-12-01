@@ -22,28 +22,79 @@ const appRoot = document.querySelector<HTMLDivElement>("#app")!;
 appRoot.innerHTML = `
   <div class="app-shell">
     <header class="tab-bar" id="tabBar"></header>
-    <nav class="toolbar" id="toolbar">
-      <div class="toolbar-group">
-        <button class="btn" id="btnSidebar" title="Panel lateral">☰ Panel</button>
-        <div class="toolbar-sep"></div>
-        <button class="btn primary" id="btnOpen" title="Abrir PDF (Ctrl+O)">Abrir PDF</button>
-        <button class="btn" id="btnSave" title="Guardar (Ctrl+S)">Guardar</button>
-        <button class="btn" id="btnSaveAs" title="Guardar como (Ctrl+Shift+S)">Guardar como</button>
-        <div class="toolbar-sep"></div>
-        <button class="btn" id="btnSelect" title="Seleccionar texto (V)">↖ Seleccionar</button>
-        <button class="btn" id="btnHand" title="Mano (H)">✋ Mano</button>
-        <button class="btn" id="btnEditText" title="Editar texto fluido (E)">✎ Editar texto</button>
-        <div class="toolbar-sep"></div>
-        <button class="btn" id="btnRotateLeft" title="Rotar -90°">↺ Rotar</button>
-        <button class="btn" id="btnRotateRight" title="Rotar +90°">↻ Rotar</button>
-        <button class="btn" id="btnInsertBlank" title="Insertar página en blanco">+ Página</button>
-        <button class="btn" id="btnDeletePage" title="Eliminar página actual">🗑 Eliminar</button>
-        <button class="btn" id="btnExtract" title="Extraer página actual a nuevo PDF">↗ Extraer</button>
-        <button class="btn" id="btnMerge" title="Unir varios PDFs en uno">⊕ Unir PDFs</button>
+    <nav class="ribbon-bar" id="ribbonBar">
+      <div class="ribbon-groups">
+        <div class="ribbon-group">
+          <div class="ribbon-row">
+            <button class="btn" id="btnSidebar" title="Panel lateral">☰</button>
+            <button class="btn primary" id="btnOpen" title="Abrir PDF (Ctrl+O)">Abrir</button>
+            <button class="btn" id="btnSave" title="Guardar (Ctrl+S)">💾 Guardar</button>
+            <button class="btn" id="btnSaveAs" title="Guardar como (Ctrl+Shift+S)">Guardar como</button>
+          </div>
+          <div class="ribbon-row">
+            <button class="btn" id="btnSelect" title="Seleccionar texto (V)">↖ Seleccionar</button>
+            <button class="btn" id="btnHand" title="Mano (H)">✋ Mano</button>
+            <button class="btn" id="btnEditText" title="Editar texto en línea (E)">✎ Editar texto</button>
+          </div>
+          <div class="ribbon-label">Archivo y Modo</div>
+        </div>
+
+        <div class="ribbon-group" id="ribbonFontGroup">
+          <div class="ribbon-row">
+            <select class="ribbon-select" id="fmtFontFamily" title="Fuente" disabled style="width:128px;">
+              <option value="Arial">Arial</option>
+              <option value="Times New Roman">Times New Roman</option>
+              <option value="Calibri">Calibri</option>
+              <option value="Courier New">Courier New</option>
+            </select>
+            <select class="ribbon-select" id="fmtFontSize" title="Tamaño de fuente" disabled style="width:56px;">
+              <option value="8">8</option>
+              <option value="9">9</option>
+              <option value="10">10</option>
+              <option value="11">11</option>
+              <option value="12">12</option>
+              <option value="14">14</option>
+              <option value="16">16</option>
+              <option value="18">18</option>
+              <option value="20">20</option>
+              <option value="22">22</option>
+              <option value="24">24</option>
+              <option value="28">28</option>
+              <option value="36">36</option>
+              <option value="48">48</option>
+            </select>
+            <button class="btn" id="fmtSizeUp" title="Aumentar tamaño" disabled>A▲</button>
+            <button class="btn" id="fmtSizeDown" title="Reducir tamaño" disabled>A▼</button>
+          </div>
+          <div class="ribbon-row">
+            <button class="btn" id="fmtBold" title="Negrita" disabled><b>N</b></button>
+            <button class="btn" id="fmtItalic" title="Cursiva" disabled><i>K</i></button>
+            <input type="color" class="ribbon-color" id="fmtColor" value="#000000" title="Color de texto" disabled />
+            <button class="btn" id="fmtAlignLeft" title="Alinear a la izquierda" disabled>≡</button>
+            <button class="btn" id="fmtAlignCenter" title="Centrar" disabled>≣</button>
+            <button class="btn" id="fmtAlignRight" title="Alinear a la derecha" disabled>⫸</button>
+          </div>
+          <div class="ribbon-label">Fuente y Párrafo</div>
+        </div>
+
+        <div class="ribbon-group">
+          <div class="ribbon-row">
+            <button class="btn" id="btnRotateLeft" title="Rotar -90°">↺ Rotar</button>
+            <button class="btn" id="btnRotateRight" title="Rotar +90°">↻ Rotar</button>
+            <button class="btn" id="btnInsertBlank" title="Insertar página en blanco">+ Página</button>
+            <button class="btn" id="btnDeletePage" title="Eliminar página actual">🗑 Eliminar</button>
+          </div>
+          <div class="ribbon-row">
+            <button class="btn" id="btnExtract" title="Extraer página actual">↗ Extraer</button>
+            <button class="btn" id="btnMerge" title="Unir PDFs">⊕ Unir PDFs</button>
+            <button class="btn" id="btnSearch" title="Buscar texto (Ctrl+F)">🔍 Buscar</button>
+          </div>
+          <div class="ribbon-label">Páginas y Herramientas</div>
+        </div>
       </div>
-      <div class="toolbar-group">
-        <button class="btn" id="btnSearch" title="Buscar texto (Ctrl+F)">🔍 Buscar</button>
-        <button class="btn" id="btnTheme" title="Cambiar tema">🌓 Tema</button>
+
+      <div class="ribbon-group" style="border-right:none;justify-content:center;">
+        <button class="btn" id="btnTheme" title="Cambiar tema claro/oscuro">🌓 Tema</button>
       </div>
     </nav>
 
@@ -95,6 +146,7 @@ const tabBar = document.getElementById("tabBar")!;
 const workspace = document.getElementById("workspace")!;
 const sidebarContent = document.getElementById("sidebarContent")!;
 const viewerContainer = document.getElementById("viewerContainer")!;
+const ribbonFontGroup = document.getElementById("ribbonFontGroup")!;
 const emptyState = document.getElementById("emptyState")!;
 const statusText = document.getElementById("statusText")!;
 const statusControls = document.getElementById("statusControls")!;
@@ -116,7 +168,7 @@ function showToast(msg: string): void {
   }, 3000);
 }
 
-const viewer = new PdfViewer(viewerContainer);
+const viewer = new PdfViewer(viewerContainer, ribbonFontGroup);
 const sidebar = new SidebarPanel(
   sidebarContent,
   (pageIdx) => {

@@ -1,6 +1,7 @@
 use crate::pdf_engine::cache::{RenderCache, RenderCacheKey};
 use crate::pdf_engine::text_reflow::{
     apply_paragraph_edit_on_doc, apply_redactions_on_page, extract_paragraphs_from_page,
+    render_page_excluding_objects,
 };
 use crate::pdf_engine::types::{
     BookmarkNode, DocumentInfo, EditableParagraph, NormalizedRect, PageDimension,
@@ -110,6 +111,13 @@ enum WorkerCmd {
         page_index: u32,
         areas: Vec<RectPt>,
         reply: oneshot::Sender<Result<DocumentInfo, PdfError>>,
+    },
+    RenderPageExcluding {
+        doc_id: String,
+        page_index: u32,
+        width_px: u32,
+        hidden_object_indices: Vec<u32>,
+        reply: oneshot::Sender<Result<Vec<u8>, PdfError>>,
     },
 }
 
@@ -299,6 +307,26 @@ impl PdfEngineHandle {
                                 page_index,
                                 &areas,
                             );
+                            let _ = reply.send(res);
+                        }
+                        WorkerCmd::RenderPageExcluding {
+                            doc_id,
+                            page_index,
+                            width_px,
+                            hidden_object_indices,
+                            reply,
+                        } => {
+                            let res = docs
+                                .get_mut(&doc_id)
+                                .ok_or_else(|| PdfError::DocumentNotFound(doc_id.clone()))
+                                .and_then(|open| {
+                                    render_page_excluding_objects(
+                                        &mut open.doc,
+                                        page_index,
+                                        width_px,
+                                        &hidden_object_indices,
+                                    )
+                                });
                             let _ = reply.send(res);
                         }
                     }
@@ -529,6 +557,23 @@ impl PdfEngineHandle {
         })
         .await
     }
+
+    pub async fn render_page_excluding(
+        &self,
+        doc_id: String,
+        page_index: u32,
+        width_px: u32,
+        hidden_object_indices: Vec<u32>,
+    ) -> Result<Vec<u8>, PdfError> {
+        self.call(|reply| WorkerCmd::RenderPageExcluding {
+            doc_id,
+            page_index,
+            width_px,
+            hidden_object_indices,
+            reply,
+        })
+        .await
+    }
 }
 
 fn reply_init_error(cmd: WorkerCmd, msg: &str) {
@@ -543,7 +588,7 @@ fn reply_init_error(cmd: WorkerCmd, msg: &str) {
         WorkerCmd::SaveDocument { reply, .. } => {
             let _ = reply.send(Err(err));
         }
-        WorkerCmd::RenderPage { reply, .. } => {
+        WorkerCmd::RenderPage { reply, .. } | WorkerCmd::RenderPageExcluding { reply, .. } => {
             let _ = reply.send(Err(err));
         }
         WorkerCmd::GetPageTextLayout { reply, .. } => {

@@ -1,8 +1,175 @@
 use crate::pdf_engine::types::{
     EditableParagraph, NormalizedRect, ParagraphEditRequest, PdfError, RectPt,
 };
+use image::{ImageFormat, RgbaImage};
 use pdfium_render::prelude::*;
+use std::io::Cursor;
 use std::path::PathBuf;
+
+#[derive(Debug, Clone)]
+struct HBarrier {
+    y: f32,
+    x_min: f32,
+    x_max: f32,
+}
+
+#[derive(Debug, Clone)]
+struct VBarrier {
+    x: f32,
+    y_min: f32,
+    y_max: f32,
+}
+
+#[derive(Debug, Default)]
+struct PageBarriers {
+    horizontals: Vec<HBarrier>,
+    verticals: Vec<VBarrier>,
+}
+
+impl PageBarriers {
+    fn add_segment(&mut self, x1: f32, y1: f32, x2: f32, y2: f32) {
+        let dx = (x2 - x1).abs();
+        let dy = (y2 - y1).abs();
+        if dy <= 2.5 && dx >= 8.0 {
+            self.horizontals.push(HBarrier {
+                y: (y1 + y2) * 0.5,
+                x_min: x1.min(x2),
+                x_max: x1.max(x2),
+            });
+        } else if dx <= 2.5 && dy >= 6.0 {
+            self.verticals.push(VBarrier {
+                x: (x1 + x2) * 0.5,
+                y_min: y1.min(y2),
+                y_max: y1.max(y2),
+            });
+        }
+    }
+
+    fn has_vertical_between(&self, x_left: f32, x_right: f32, y_low: f32, y_high: f32) -> bool {
+        let min_x = x_left.min(x_right) - 0.5;
+        let max_x = x_left.max(x_right) + 0.5;
+        let min_y = y_low.min(y_high);
+        let max_y = y_low.max(y_high);
+
+        self.verticals.iter().any(|v| {
+            v.x >= min_x && v.x <= max_x && v.y_max >= min_y && v.y_min <= max_y
+        })
+    }
+
+    fn has_horizontal_between(&self, y_low: f32, y_high: f32, x_left: f32, x_right: f32) -> bool {
+        let min_y = y_low.min(y_high) - 0.5;
+        let max_y = y_low.max(y_high) + 0.5;
+        let min_x = x_left.min(x_right);
+        let max_x = x_left.max(x_right);
+
+        self.horizontals.iter().any(|h| {
+            h.y >= min_y && h.y <= max_y && h.x_max >= min_x && h.x_min <= max_x
+        })
+    }
+}
+
+fn is_nearly_white(c: PdfColor) -> bool {
+    c.alpha() == 0 || (c.red() > 245 && c.green() > 245 && c.blue() > 245)
+}
+
+fn collect_barriers_from_object(obj: &PdfPageObject<'_>, barriers: &mut PageBarriers) {
+    match obj {
+        PdfPageObject::XObjectForm(form) => {
+            for child in form.iter() {
+                collect_barriers_from_object(&child, barriers);
+            }
+        }
+        PdfPageObject::Path(path_obj) => {
+            let is_stroked = path_obj.is_stroked().unwrap_or(false)
+                && obj
+                    .stroke_color()
+                    .map(|c| c.alpha() > 0 && !is_nearly_white(c))
+                    .unwrap_or(true);
+            let is_filled_dark =
+                !matches!(path_obj.fill_mode(), Ok(PdfPathFillMode::None) | Err(_))
+                    && obj
+                        .fill_color()
+                        .map(|c| !is_nearly_white(c))
+                        .unwrap_or(false);
+
+            if !is_stroked && !is_filled_dark {
+                return;
+            }
+
+            if let Ok(quad) = obj.bounds() {
+                let r = quad.to_rect();
+                let w = r.width().value;
+                let h = r.height().value;
+                if is_filled_dark && h <= 3.0 && w >= 8.0 {
+                    barriers.add_segment(
+                        r.left().value,
+                        r.bottom().value,
+                        r.right().value,
+                        r.bottom().value,
+                    );
+                } else if is_filled_dark && w <= 3.0 && h >= 6.0 {
+                    barriers.add_segment(
+                        r.left().value,
+                        r.bottom().value,
+                        r.left().value,
+                        r.top().value,
+                    );
+                }
+            }
+
+            let segs = match path_obj.matrix() {
+                Ok(mat) => path_obj.segments().transform(mat),
+                Err(_) => path_obj.segments(),
+            };
+
+            let mut cur_x = 0.0f32;
+            let mut cur_y = 0.0f32;
+            let mut sub_x = 0.0f32;
+            let mut sub_y = 0.0f32;
+            let mut has_cur = false;
+
+            for seg in segs.iter() {
+                let sx = seg.x().value;
+                let sy = seg.y().value;
+                match seg.segment_type() {
+                    PdfPathSegmentType::MoveTo => {
+                        cur_x = sx;
+                        cur_y = sy;
+                        sub_x = sx;
+                        sub_y = sy;
+                        has_cur = true;
+                    }
+                    PdfPathSegmentType::LineTo => {
+                        if has_cur && is_stroked {
+                            barriers.add_segment(cur_x, cur_y, sx, sy);
+                        }
+                        cur_x = sx;
+                        cur_y = sy;
+                    }
+                    PdfPathSegmentType::BezierTo => {
+                        cur_x = sx;
+                        cur_y = sy;
+                    }
+                    PdfPathSegmentType::Unknown => {}
+                }
+                if seg.is_close() && has_cur && is_stroked {
+                    barriers.add_segment(cur_x, cur_y, sub_x, sub_y);
+                    cur_x = sub_x;
+                    cur_y = sub_y;
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+fn extract_page_barriers(page: &PdfPage<'_>) -> PageBarriers {
+    let mut barriers = PageBarriers::default();
+    for obj in page.objects().iter() {
+        collect_barriers_from_object(&obj, &mut barriers);
+    }
+    barriers
+}
 
 #[derive(Debug, Clone)]
 struct TextFrag {
@@ -82,20 +249,32 @@ fn starts_with_bullet(text: &str) -> bool {
         || trimmed.starts_with("▪ ")
 }
 
-/// Extracts text objects from a PDF page and reconstructs continuous, editable paragraphs
-/// instead of exposing fragmented single-line/kerning blocks.
+fn base_font_family(name: &str) -> &'static str {
+    let lower = name.to_ascii_lowercase();
+    if lower.contains("times") || lower.contains("serif") || lower.contains("georgia") {
+        "serif"
+    } else if lower.contains("courier") || lower.contains("consolas") || lower.contains("mono") {
+        "mono"
+    } else {
+        "sans"
+    }
+}
+
+/// Extracts text objects from a PDF page and reconstructs editable cells/paragraphs
+/// respecting table borders (`PdfPageObject::Path`) and form layout boundaries.
 pub fn extract_paragraphs_from_page(
     page: &PdfPage<'_>,
 ) -> Result<Vec<EditableParagraph>, PdfError> {
     let page_width = page.width().value.max(1.0);
     let page_height = page.height().value.max(1.0);
+    let barriers = extract_page_barriers(page);
 
     let mut frags: Vec<TextFrag> = Vec::new();
     for (idx, obj) in page.objects().iter().enumerate() {
         let PdfPageObject::Text(text_obj) = &obj else {
             continue;
         };
-        let raw_text = text_obj.text();
+        let raw_text = text_obj.text().replace('\u{a0}', " ");
         if raw_text.trim().is_empty() {
             continue;
         }
@@ -141,17 +320,27 @@ pub fn extract_paragraphs_from_page(
         }
     });
 
-    // Step 1: Merge fragments into visual lines
+    // Step 1: Merge fragments into visual lines, NEVER crossing vertical table borders or wide gaps
     let mut lines: Vec<TextLine> = Vec::new();
     for frag in frags {
         let mut merged = false;
         if let Some(last) = lines.last_mut() {
             let ref_size = last.font_size.max(frag.font_size);
-            let same_baseline = (last.mid_y() - frag.mid_y()).abs() <= ref_size * 0.45;
+            let same_baseline = (last.mid_y() - frag.mid_y()).abs() <= ref_size * 0.42;
             let gap = frag.left - last.right;
-            let reasonable_x = gap <= ref_size * 3.2 && frag.left >= last.left - ref_size * 0.5;
+            let reasonable_x = gap <= ref_size * 1.45 && frag.left >= last.left - ref_size * 0.35;
+            let blocked_by_line = barriers.has_vertical_between(
+                last.right,
+                frag.left,
+                last.bottom.min(frag.bottom),
+                last.top.max(frag.top),
+            );
+            let label_split = last.text.trim_end().ends_with(':') && gap > ref_size * 0.9;
+            let style_compatible =
+                (last.font_size - frag.font_size).abs() <= ref_size * 0.25
+                    && last.color_hex == frag.color_hex;
 
-            if same_baseline && reasonable_x {
+            if same_baseline && reasonable_x && !blocked_by_line && !label_split && style_compatible {
                 let needs_space = gap > ref_size * 0.18
                     && !last.text.ends_with(char::is_whitespace)
                     && !frag.text.starts_with(char::is_whitespace);
@@ -185,7 +374,7 @@ pub fn extract_paragraphs_from_page(
         }
     }
 
-    // Step 2: Cluster lines into continuous paragraphs
+    // Step 2: Cluster lines into paragraphs ONLY when inside the same cell/region (no horizontal/vertical border between)
     struct ParagraphAcc {
         lines: Vec<TextLine>,
     }
@@ -197,18 +386,42 @@ pub fn extract_paragraphs_from_page(
             if let Some(prev) = acc.lines.last() {
                 let size_ratio = (line.font_size - prev.font_size).abs() / prev.font_size.max(1.0);
                 let vertical_step = prev.mid_y() - line.mid_y();
-                let valid_step = vertical_step >= prev.font_size * 0.65
-                    && vertical_step <= prev.font_size * 2.15;
-                let left_aligned = (line.left - prev.left).abs() <= prev.font_size * 2.5;
+                let valid_step = vertical_step >= prev.font_size * 0.75
+                    && vertical_step <= prev.font_size * 1.65;
+                let left_aligned = (line.left - prev.left).abs() <= prev.font_size * 2.0;
                 let overlap_w = line.right.min(prev.right) - line.left.max(prev.left);
                 let min_w = (line.right - line.left).min(prev.right - prev.left).max(1.0);
-                let centered_or_overlapping = overlap_w / min_w >= 0.45;
-                let same_color = line.color_hex == prev.color_hex;
+                let centered_or_overlapping = overlap_w / min_w >= 0.5;
+                let same_style = line.color_hex == prev.color_hex
+                    && line.is_bold == prev.is_bold
+                    && base_font_family(&line.font_name) == base_font_family(&prev.font_name);
 
-                if size_ratio <= 0.18
+                let blocked_h = barriers.has_horizontal_between(
+                    line.mid_y(),
+                    prev.mid_y(),
+                    prev.left.min(line.left),
+                    prev.right.max(line.right),
+                );
+                let blocked_v = barriers.has_vertical_between(
+                    prev.left.min(line.left),
+                    prev.right.max(line.right),
+                    line.mid_y(),
+                    prev.mid_y(),
+                ) && !centered_or_overlapping;
+
+                let both_form_labels =
+                    prev.text.trim_end().ends_with(':') && line.text.trim_end().ends_with(':');
+                let is_short_numeric_row = prev.text.trim().chars().all(|c| c.is_ascii_digit())
+                    || line.text.trim().chars().all(|c| c.is_ascii_digit());
+
+                if size_ratio <= 0.12
                     && valid_step
                     && (left_aligned || centered_or_overlapping)
-                    && same_color
+                    && same_style
+                    && !blocked_h
+                    && !blocked_v
+                    && !both_form_labels
+                    && !is_short_numeric_row
                     && !starts_with_bullet(&line.text)
                 {
                     belongs = true;
@@ -252,7 +465,6 @@ pub fn extract_paragraphs_from_page(
                 step_sum += step;
                 step_count += 1;
 
-                // Handle hyphenated word wrap cleanly or join lines with a space
                 if combined_text.ends_with('-') {
                     combined_text.pop();
                 } else if !combined_text.ends_with(char::is_whitespace) {
@@ -268,13 +480,19 @@ pub fn extract_paragraphs_from_page(
             first.font_size * 1.25
         };
 
-        // For single-line titles/sentences, allow natural word-wrap up to the right page margin
-        let box_width = (right - left).max(40.0);
-        let right_margin_width = (page_width - left - 36.0).max(box_width);
-        let max_width_pt = if acc.lines.len() == 1 && box_width < page_width * 0.55 {
-            right_margin_width
+        // Respect nearest vertical cell border to the right so inline editing never overflows into neighbor cells
+        let cell_right_limit = barriers
+            .verticals
+            .iter()
+            .filter(|v| v.x > left + 6.0 && v.y_max >= bottom && v.y_min <= top)
+            .map(|v| v.x - 4.0)
+            .fold(page_width - 24.0, f32::min);
+
+        let box_width = (right - left).max(24.0);
+        let max_width_pt = if acc.lines.len() == 1 {
+            (cell_right_limit - left).max(box_width)
         } else {
-            box_width.max(120.0)
+            box_width.max(40.0)
         };
 
         let norm_bounds = NormalizedRect {
@@ -306,6 +524,86 @@ pub fn extract_paragraphs_from_page(
     }
 
     Ok(result)
+}
+
+/// Renders the page PNG while temporarily hiding `hidden_object_indices` using
+/// `PdfPageTextRenderMode::Invisible`, preserving all table lines, cell borders and logos intact.
+pub fn render_page_excluding_objects(
+    doc: &mut PdfDocument<'static>,
+    page_index: u32,
+    width_px: u32,
+    hidden_object_indices: &[u32],
+) -> Result<Vec<u8>, PdfError> {
+    let idx = u16::try_from(page_index).map_err(|_| PdfError::InvalidPage(page_index))?;
+    let mut page = doc
+        .pages()
+        .get(idx)
+        .map_err(|_| PdfError::InvalidPage(page_index))?;
+
+    let mut saved_states: Vec<(usize, PdfPageTextRenderMode, Option<PdfColor>)> = Vec::new();
+    for &obj_idx in hidden_object_indices {
+        let u = obj_idx as usize;
+        if let Ok(mut obj) = page.objects().get(u) {
+            let prev_fill = obj.fill_color().ok();
+            let prev_mode = obj.as_text_object_mut().map(|t| t.render_mode());
+            if let Some(prev) = prev_mode {
+                let mut changed = false;
+                if let Some(text_obj) = obj.as_text_object_mut() {
+                    if text_obj
+                        .set_render_mode(PdfPageTextRenderMode::Invisible)
+                        .is_ok()
+                    {
+                        changed = true;
+                    }
+                }
+                let _ = obj.set_fill_color(PdfColor::new(0, 0, 0, 0));
+                if changed || prev_fill.is_some() {
+                    saved_states.push((u, prev, prev_fill));
+                }
+            }
+        }
+    }
+
+    if !saved_states.is_empty() {
+        let _ = page.regenerate_content();
+    }
+
+    let clamped_width = width_px.clamp(64, 4096);
+    let config = PdfRenderConfig::new()
+        .set_target_width(clamped_width as i32)
+        .render_form_data(true)
+        .render_annotations(true);
+
+    let render_data = page
+        .render_with_config(&config)
+        .map(|bitmap| (bitmap.width() as u32, bitmap.height() as u32, bitmap.as_rgba_bytes()))
+        .map_err(|e| PdfError::Pdfium(format!("{e:?}")));
+
+    // Always restore original render modes and fill colors
+    if !saved_states.is_empty() {
+        for (u, prev_mode, prev_fill) in saved_states {
+            if let Ok(mut obj) = page.objects().get(u) {
+                if let Some(text_obj) = obj.as_text_object_mut() {
+                    let _ = text_obj.set_render_mode(prev_mode);
+                }
+                if let Some(c) = prev_fill {
+                    let _ = obj.set_fill_color(c);
+                }
+            }
+        }
+        let _ = page.regenerate_content();
+    }
+
+    let (w, h, rgba) = render_data?;
+
+    let img = RgbaImage::from_raw(w, h, rgba)
+        .ok_or_else(|| PdfError::ImageEncode("Buffer RGBA inválido".to_string()))?;
+
+    let mut png_bytes = Vec::new();
+    img.write_to(&mut Cursor::new(&mut png_bytes), ImageFormat::Png)
+        .map_err(|e| PdfError::ImageEncode(e.to_string()))?;
+
+    Ok(png_bytes)
 }
 
 /// Resolves the best Windows TrueType Unicode font matching the original PDF font style,
@@ -362,7 +660,6 @@ fn resolve_font_token(
         }
     }
 
-    // Fallback to Arial Unicode or built-in Helvetica
     let fallback_arial = PathBuf::from(r"C:\Windows\Fonts\arial.ttf");
     if fallback_arial.exists() {
         if let Ok(token) = doc
@@ -441,7 +738,7 @@ fn wrap_text_lines(
     out_lines
 }
 
-/// Replaces the original text objects of a paragraph with newly reflowed, Unicode-safe
+/// Replaces the original text objects of a paragraph/cell with newly reflowed, Unicode-safe
 /// `PdfPageTextObject`s in PDFium.
 pub fn apply_paragraph_edit_on_doc(
     doc: &mut PdfDocument<'static>,
@@ -458,13 +755,17 @@ pub fn apply_paragraph_edit_on_doc(
         req.max_width_pt,
     );
     let fill_color = parse_hex_color(&req.color_hex);
+    let line_widths: Vec<f32> = wrapped_lines
+        .iter()
+        .map(|l| measure_text_width(doc, l, font_token, req.font_size_pt))
+        .collect();
+    let align = req.align.as_deref().unwrap_or("left");
 
     let mut page = doc
         .pages()
         .get(idx)
         .map_err(|_| PdfError::InvalidPage(page_index))?;
 
-    // Remove original objects in descending index order so remaining indices stay valid
     let mut indices = req.object_indices.clone();
     indices.sort_unstable();
     indices.dedup();
@@ -473,13 +774,13 @@ pub fn apply_paragraph_edit_on_doc(
     for obj_idx in indices {
         let count = page.objects().len();
         if (obj_idx as usize) < count {
-            let _ = page.objects_mut().remove_object_at_index(obj_idx as usize);
+            if let Ok(removed) = page.objects_mut().remove_object_at_index(obj_idx as usize) {
+                std::mem::forget(removed);
+            }
         }
     }
 
     if !req.new_text.trim().is_empty() {
-        let start_x = req.bounds_pt.left;
-        // Baseline of first line sits roughly 0.85 * font_size below top of bounding box
         let first_baseline_y = req.bounds_pt.top - (req.font_size_pt * 0.85);
         let step_y = req.line_height_pt.max(req.font_size_pt * 1.12);
 
@@ -487,11 +788,17 @@ pub fn apply_paragraph_edit_on_doc(
             if line_text.is_empty() {
                 continue;
             }
+            let lw = line_widths.get(line_i).copied().unwrap_or(0.0);
+            let x = match align {
+                "center" => req.bounds_pt.left + ((req.max_width_pt - lw) * 0.5).max(0.0),
+                "right" => req.bounds_pt.left + (req.max_width_pt - lw).max(0.0),
+                _ => req.bounds_pt.left,
+            };
             let y = first_baseline_y - (line_i as f32 * step_y);
             let mut text_obj = page
                 .objects_mut()
                 .create_text_object(
-                    PdfPoints::new(start_x),
+                    PdfPoints::new(x),
                     PdfPoints::new(y),
                     line_text,
                     font_token,
@@ -537,7 +844,9 @@ pub fn apply_redactions_on_page(
     to_remove.sort_unstable();
     to_remove.reverse();
     for idx in to_remove {
-        let _ = page.objects_mut().remove_object_at_index(idx);
+        if let Ok(removed) = page.objects_mut().remove_object_at_index(idx) {
+            std::mem::forget(removed);
+        }
     }
 
     for area in areas {
@@ -564,10 +873,9 @@ mod tests {
     use std::path::Path;
 
     #[test]
-    fn merges_fragments_into_paragraph_and_rewrites_with_unicode() {
+    fn keeps_table_cells_separate_and_merges_true_paragraphs() {
         let dll = Path::new("bin/pdfium.dll");
         if !dll.exists() {
-            // Skip gracefully if run outside src-tauri
             return;
         }
 
@@ -581,33 +889,53 @@ mod tests {
                 .pages_mut()
                 .create_page_at_start(PdfPagePaperSize::a4())
                 .expect("create page");
+
+            // Draw table grid lines separating Row 1 and Row 2 and Col 1 (x=95)
             page.objects_mut()
-                .create_text_object(
-                    PdfPoints::new(72.0),
-                    PdfPoints::new(750.0),
-                    "Ho",
-                    font,
-                    PdfPoints::new(12.0),
+                .create_path_object_line(
+                    PdfPoints::new(95.0),
+                    PdfPoints::new(660.0),
+                    PdfPoints::new(95.0),
+                    PdfPoints::new(720.0),
+                    PdfColor::BLACK,
+                    PdfPoints::new(1.0),
                 )
                 .unwrap();
             page.objects_mut()
-                .create_text_object(
-                    PdfPoints::new(87.0),
-                    PdfPoints::new(750.0),
-                    "la mundo",
-                    font,
-                    PdfPoints::new(12.0),
+                .create_path_object_line(
+                    PdfPoints::new(50.0),
+                    PdfPoints::new(690.0),
+                    PdfPoints::new(300.0),
+                    PdfPoints::new(690.0),
+                    PdfColor::BLACK,
+                    PdfPoints::new(1.0),
                 )
+                .unwrap();
+
+            // Row 1 Col 1 & Col 2
+            page.objects_mut()
+                .create_text_object(PdfPoints::new(65.0), PdfPoints::new(700.0), "1", font, PdfPoints::new(10.0))
                 .unwrap();
             page.objects_mut()
-                .create_text_object(
-                    PdfPoints::new(72.0),
-                    PdfPoints::new(734.0),
-                    "segunda linea",
-                    font,
-                    PdfPoints::new(12.0),
-                )
+                .create_text_object(PdfPoints::new(105.0), PdfPoints::new(700.0), "_____ / DICIEMBRE / 2026", font, PdfPoints::new(10.0))
                 .unwrap();
+
+            // Row 2 Col 1 & Col 2
+            page.objects_mut()
+                .create_text_object(PdfPoints::new(65.0), PdfPoints::new(670.0), "2", font, PdfPoints::new(10.0))
+                .unwrap();
+            page.objects_mut()
+                .create_text_object(PdfPoints::new(105.0), PdfPoints::new(670.0), "_____ / DICIEMBRE / 2026", font, PdfPoints::new(10.0))
+                .unwrap();
+
+            // Free paragraph (2 lines, no border between)
+            page.objects_mut()
+                .create_text_object(PdfPoints::new(72.0), PdfPoints::new(600.0), "Primera linea del parrafo", font, PdfPoints::new(12.0))
+                .unwrap();
+            page.objects_mut()
+                .create_text_object(PdfPoints::new(72.0), PdfPoints::new(584.0), "segunda linea continua", font, PdfPoints::new(12.0))
+                .unwrap();
+
             page.regenerate_content().unwrap();
         }
 
@@ -616,30 +944,49 @@ mod tests {
             extract_paragraphs_from_page(&page).unwrap()
         };
 
-        assert_eq!(paras.len(), 1, "should merge 3 fragments across 2 lines into 1 continuous paragraph");
-        assert!(paras[0].text.contains("Hola mundo"));
-        assert!(paras[0].text.contains("segunda linea"));
+        // Must produce 5 distinct items: "1", "_____ / DICIEMBRE / 2026", "2", "_____ / DICIEMBRE / 2026", and the 2-line paragraph!
+        assert_eq!(paras.len(), 5, "Got: {:?}", paras.iter().map(|p| &p.text).collect::<Vec<_>>());
+        assert_eq!(paras[0].text, "1");
+        assert_eq!(paras[1].text, "_____ / DICIEMBRE / 2026");
+        assert_eq!(paras[2].text, "2");
+        assert_eq!(paras[3].text, "_____ / DICIEMBRE / 2026");
+        assert_eq!(paras[4].text, "Primera linea del parrafo segunda linea continua");
 
+        // Test rendering clean background excluding object index of "1"
+        let png_all = render_page_excluding_objects(&mut doc, 0, 600, &[]).unwrap();
+        let png_excl = render_page_excluding_objects(&mut doc, 0, 600, &paras[0].object_indices).unwrap();
+        assert_ne!(png_all, png_excl, "Excluded text object MUST change rendered pixels!");
+        // Also exclude ALL text objects and verify the excluded text is gone from PNG
+        let all_text_indices: Vec<u32> = paras.iter().flat_map(|p| p.object_indices.iter().copied()).collect();
+        let png_no_text = render_page_excluding_objects(&mut doc, 0, 600, &all_text_indices).unwrap();
+        let img_all = image::load_from_memory(&png_all).unwrap().to_rgba8();
+        let img_no_text = image::load_from_memory(&png_no_text).unwrap().to_rgba8();
+        let dark_all = img_all.pixels().filter(|p| p[0] < 128 && p[1] < 128 && p[2] < 128).count();
+        let dark_no_text = img_no_text.pixels().filter(|p| p[0] < 128 && p[1] < 128 && p[2] < 128).count();
+        assert!(dark_no_text < dark_all, "Hiding text objects must remove dark text pixels while keeping grid lines!");
+
+        // Test editing only "_____ / DICIEMBRE / 2026" in Row 1 without touching "1" or Row 2
         let edit = ParagraphEditRequest {
-            object_indices: paras[0].object_indices.clone(),
-            new_text: "Texto fluido editado con ñ, áéíóú y salto automático de línea en el párrafo.".to_string(),
-            bounds_pt: paras[0].bounds_pt,
-            max_width_pt: 200.0,
-            font_size_pt: paras[0].font_size_pt,
-            line_height_pt: paras[0].line_height_pt,
-            font_name: paras[0].font_name.clone(),
+            object_indices: paras[1].object_indices.clone(),
+            new_text: "01 / DICIEMBRE / 2026".to_string(),
+            bounds_pt: paras[1].bounds_pt,
+            max_width_pt: paras[1].max_width_pt,
+            font_size_pt: paras[1].font_size_pt,
+            line_height_pt: paras[1].line_height_pt,
+            font_name: paras[1].font_name.clone(),
             is_bold: false,
             is_italic: false,
-            color_hex: "#112233".to_string(),
+            color_hex: "#000000".to_string(),
         };
-
         apply_paragraph_edit_on_doc(&mut doc, 0, &edit).unwrap();
 
-        let page = doc.pages().get(0).unwrap();
-        let page_text = page.text().unwrap().all();
-        assert!(page_text.contains("Texto fluido editado"));
-        assert!(page_text.contains("ñ"));
-        assert!(page_text.contains("áéíóú"));
-        assert!(!page_text.contains("Hola mundo"));
+        let paras_after = {
+            let page = doc.pages().get(0).unwrap();
+            extract_paragraphs_from_page(&page).unwrap()
+        };
+        let texts: Vec<&str> = paras_after.iter().map(|p| p.text.as_str()).collect();
+        assert!(texts.contains(&"1"));
+        assert!(texts.contains(&"01 / DICIEMBRE / 2026"));
+        assert!(texts.contains(&"2"));
     }
 }

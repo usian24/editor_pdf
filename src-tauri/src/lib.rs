@@ -18,6 +18,7 @@ pub fn run() {
             commands::document::get_bookmarks,
             commands::document::search_text,
             commands::render::render_page,
+            commands::render::render_page_excluding,
             commands::render::render_thumbnail,
             commands::render::get_page_text_layout,
             commands::pages::rotate_pages,

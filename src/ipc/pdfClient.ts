@@ -98,6 +98,21 @@ export async function renderPagePng(
   return new Blob([buffer], { type: "image/png" });
 }
 
+export async function renderPageExcludingPng(
+  docId: string,
+  pageIndex: number,
+  widthPx: number,
+  hiddenObjectIndices: number[]
+): Promise<Blob> {
+  const buffer = await invoke<ArrayBuffer>("render_page_excluding", {
+    docId,
+    pageIndex,
+    widthPx: Math.round(widthPx),
+    hiddenObjectIndices,
+  });
+  return new Blob([buffer], { type: "image/png" });
+}
+
 export async function renderThumbnailPng(
   docId: string,
   pageIndex: number,
@@ -210,6 +225,7 @@ export interface ParagraphEditRequest {
   isBold: boolean;
   isItalic: boolean;
   colorHex: string;
+  align?: "left" | "center" | "right";
 }
 
 export async function extractEditableParagraphs(
