@@ -36,6 +36,11 @@
     "resources": {
       "bin/pdfium.dll": "pdfium.dll"
     },
+    "windows": {
+      "nsis": {
+        "installerIcon": "icons/icon.ico"
+      }
+    },
     "fileAssociations": [
       {
         "ext": ["pdf"],

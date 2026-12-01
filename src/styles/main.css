@@ -741,6 +741,8 @@ body,
   box-shadow: var(--page-shadow);
   flex-shrink: 0;
   overflow: hidden;
+  user-select: text;
+  -webkit-user-select: text;
 }
 
 .pdf-page-canvas {
@@ -763,7 +765,10 @@ body,
   position: absolute;
   inset: 0;
   user-select: text;
-  pointer-events: none;
+  -webkit-user-select: text;
+  pointer-events: auto;
+  z-index: 8;
+  cursor: text;
 }
 
 .pdf-text-char {
@@ -772,10 +777,11 @@ body,
   line-height: 1;
   white-space: pre;
   cursor: text;
-  pointer-events: auto;
-  z-index: 8;
+  user-select: text;
+  -webkit-user-select: text;
 }
 
+.pdf-text-layer.disabled,
 .pdf-text-layer.disabled .pdf-text-char {
   pointer-events: none;
 }
@@ -939,6 +945,14 @@ body,
   pointer-events: auto;
 }
 
+.edit-drag-preview {
+  position: absolute;
+  pointer-events: none;
+  z-index: 24;
+  background: rgba(37, 99, 235, 0.28);
+  border-radius: 2px;
+}
+
 .inline-pdf-editor {
   position: absolute;
   z-index: 25;
@@ -953,6 +967,9 @@ body,
   white-space: pre-wrap;
   word-wrap: break-word;
   caret-color: #111827;
+  user-select: text;
+  -webkit-user-select: text;
+  cursor: text;
 }
 
 /* Continuous thicker rounded Canva-style text/image frame */
@@ -979,10 +996,10 @@ body,
   background: transparent;
 }
 
-.box-edge-n { left: 6px; right: 6px; top: -5px; height: 10px; }
-.box-edge-s { left: 6px; right: 6px; bottom: -5px; height: 10px; }
-.box-edge-w { top: 6px; bottom: 6px; left: -5px; width: 10px; }
-.box-edge-e { top: 6px; bottom: 6px; right: -5px; width: 10px; }
+.box-edge-n { left: 7px; right: 7px; top: -8px; height: 7px; }
+.box-edge-s { left: 7px; right: 7px; bottom: -8px; height: 7px; }
+.box-edge-w { top: 7px; bottom: 7px; left: -8px; width: 7px; }
+.box-edge-e { top: 7px; bottom: 7px; right: -8px; width: 7px; }
 
 .box-corner {
   position: absolute;
@@ -1001,10 +1018,10 @@ body,
   transform: scale(1.15);
 }
 
-.box-corner-nw { left: -6px; top: -6px; cursor: nwse-resize; }
-.box-corner-ne { right: -6px; top: -6px; cursor: nesw-resize; }
-.box-corner-sw { left: -6px; bottom: -6px; cursor: nesw-resize; }
-.box-corner-se { right: -6px; bottom: -6px; cursor: nwse-resize; }
+.box-corner-nw { left: -7px; top: -7px; cursor: nwse-resize; }
+.box-corner-ne { right: -7px; top: -7px; cursor: nesw-resize; }
+.box-corner-sw { left: -7px; bottom: -7px; cursor: nesw-resize; }
+.box-corner-se { right: -7px; bottom: -7px; cursor: nwse-resize; }
 
 .box-side {
   position: absolute;
@@ -1021,8 +1038,8 @@ body,
   transition: transform 0.1s ease;
 }
 
-.box-side-w { left: -4px; }
-.box-side-e { right: -4px; }
+.box-side-w { left: -5px; }
+.box-side-e { right: -5px; }
 
 /* Search Floating Bar */
 .search-bar {

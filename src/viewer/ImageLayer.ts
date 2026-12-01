@@ -95,6 +95,48 @@ export class ImageLayerController {
     this.contextMenu = null;
   }
 
+  public tryHandlePoint(
+    slot: HTMLElement,
+    tab: TabSession,
+    pageIndex: number,
+    event: MouseEvent,
+    action: "mousedown" | "contextmenu"
+  ): boolean {
+    if (this.toolMode !== "select" && this.toolMode !== "edit-text") return false;
+    const images = this.cache.get(pageIndex);
+    if (!images || images.length === 0) return false;
+    const slotRect = slot.getBoundingClientRect();
+    const normX = (event.clientX - slotRect.left) / Math.max(1, slotRect.width);
+    const normY = (event.clientY - slotRect.top) / Math.max(1, slotRect.height);
+
+    const hit = [...images]
+      .reverse()
+      .find(
+        (img) =>
+          normX >= img.normBounds.left &&
+          normX <= img.normBounds.right &&
+          normY >= img.normBounds.top &&
+          normY <= img.normBounds.bottom
+      );
+    if (!hit) return false;
+
+    if (action === "mousedown" && event.button === 0) {
+      event.preventDefault();
+      event.stopPropagation();
+      this.closeContextMenu();
+      this.selectImage(slot, tab, pageIndex, hit, event);
+      return true;
+    }
+    if (action === "contextmenu") {
+      event.preventDefault();
+      event.stopPropagation();
+      this.selectImage(slot, tab, pageIndex, hit);
+      this.openContextMenu(event.clientX, event.clientY, tab, pageIndex, hit);
+      return true;
+    }
+    return false;
+  }
+
   private bindGlobalEvents(): void {
     window.addEventListener("mousedown", (e) => {
       const target = e.target as HTMLElement | null;

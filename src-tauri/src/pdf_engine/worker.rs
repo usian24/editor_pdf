@@ -1193,6 +1193,41 @@ fn reply_init_error(cmd: WorkerCmd, msg: &str) {
     }
 }
 
+#[cfg(all(target_os = "windows", not(test)))]
+static EMBEDDED_PDFIUM_DLL: &[u8] = include_bytes!("../../bin/pdfium.dll");
+
+fn ensure_embedded_pdfium() -> Option<PathBuf> {
+    #[cfg(all(target_os = "windows", not(test)))]
+    {
+        let base_dir = std::env::var_os("LOCALAPPDATA")
+            .map(PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir);
+        let runtime_dir = base_dir.join("ScarletPDF").join("runtime");
+        if std::fs::create_dir_all(&runtime_dir).is_err() {
+            return None;
+        }
+        let dll_path = runtime_dir.join("pdfium.dll");
+        let expected_len = EMBEDDED_PDFIUM_DLL.len() as u64;
+        let needs_write = match std::fs::metadata(&dll_path) {
+            Ok(meta) => meta.len() != expected_len,
+            Err(_) => true,
+        };
+        if needs_write {
+            let tmp_path = runtime_dir.join("pdfium.dll.tmp");
+            if std::fs::write(&tmp_path, EMBEDDED_PDFIUM_DLL).is_ok() {
+                if std::fs::rename(&tmp_path, &dll_path).is_err() {
+                    let _ = std::fs::remove_file(&tmp_path);
+                    let _ = std::fs::write(&dll_path, EMBEDDED_PDFIUM_DLL);
+                }
+            }
+        }
+        if dll_path.exists() {
+            return Some(dll_path);
+        }
+    }
+    None
+}
+
 fn init_pdfium() -> Result<Pdfium, PdfError> {
     let mut candidate_dirs: Vec<PathBuf> = Vec::new();
 
@@ -1214,6 +1249,12 @@ fn init_pdfium() -> Result<Pdfium, PdfError> {
             if let Ok(bindings) = Pdfium::bind_to_library(&lib_path) {
                 return Ok(Pdfium::new(bindings));
             }
+        }
+    }
+
+    if let Some(embedded_path) = ensure_embedded_pdfium() {
+        if let Ok(bindings) = Pdfium::bind_to_library(&embedded_path) {
+            return Ok(Pdfium::new(bindings));
         }
     }
 

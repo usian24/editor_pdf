@@ -424,6 +424,22 @@ export class PdfViewer {
 
       const textLayer = document.createElement("div");
       textLayer.className = "pdf-text-layer";
+      textLayer.addEventListener("mousedown", (e) => {
+        if (this.currentToolMode !== "select") return;
+        const t = e.target as HTMLElement;
+        if (t.classList.contains("pdf-text-char")) return;
+        const activeTab = store.getActiveTab();
+        if (!activeTab) return;
+        this.imageLayer.tryHandlePoint(slot, activeTab, page.index, e, "mousedown");
+      });
+      textLayer.addEventListener("contextmenu", (e) => {
+        if (this.currentToolMode !== "select") return;
+        const t = e.target as HTMLElement;
+        if (t.classList.contains("pdf-text-char")) return;
+        const activeTab = store.getActiveTab();
+        if (!activeTab) return;
+        this.imageLayer.tryHandlePoint(slot, activeTab, page.index, e, "contextmenu");
+      });
 
       const searchLayer = document.createElement("div");
       searchLayer.className = "pdf-search-layer";
@@ -686,15 +702,91 @@ export class PdfViewer {
     if (editLayer.querySelector(".inline-pdf-editor")) return;
 
     editLayer.innerHTML = "";
+
     for (const para of paragraphs) {
       const hit = document.createElement("div");
       hit.className = "edit-para-hit";
+      hit.dataset.paraId = para.id;
       hit.style.left = `${(para.normBounds.left * 100).toFixed(3)}%`;
       hit.style.top = `${(para.normBounds.top * 100).toFixed(3)}%`;
       hit.style.width = `${Math.max(1.5, (para.normBounds.right - para.normBounds.left) * 100).toFixed(3)}%`;
       hit.style.height = `${Math.max(1.2, (para.normBounds.bottom - para.normBounds.top) * 100).toFixed(3)}%`;
+
+      let justDraggedAt = 0;
+
+      hit.addEventListener("mousedown", (e) => {
+        if (e.button !== 0) return;
+        e.preventDefault();
+        e.stopPropagation();
+        const startX = e.clientX;
+        const startY = e.clientY;
+        let didDrag = false;
+        let preview: HTMLElement | null = null;
+        const slotRect = slot.getBoundingClientRect();
+        const slotH = Math.max(1, slotRect.height);
+        const relStartNormY = (startY - slotRect.top) / slotH;
+        const lines = para.lineNormRects.length > 0 ? para.lineNormRects : [para.normBounds];
+        let bestLine = lines[0];
+        let bestDist = Infinity;
+        for (const lr of lines) {
+          const mid = (lr.top + lr.bottom) * 0.5;
+          const d = Math.abs(relStartNormY - mid);
+          if (d < bestDist) {
+            bestDist = d;
+            bestLine = lr;
+          }
+        }
+        const rowTop = bestLine.top * slotH;
+        const rowH = Math.max(8, (bestLine.bottom - bestLine.top) * slotH);
+
+        const onMove = (me: MouseEvent) => {
+          if (!didDrag && Math.hypot(me.clientX - startX, me.clientY - startY) < 4) return;
+          if (!didDrag) {
+            didDrag = true;
+            preview = document.createElement("div");
+            preview.className = "edit-drag-preview";
+            editLayer.appendChild(preview);
+          }
+          if (!preview) return;
+          const x1 = Math.min(startX, me.clientX) - slotRect.left;
+          const x2 = Math.max(startX, me.clientX) - slotRect.left;
+          preview.style.left = `${x1.toFixed(1)}px`;
+          preview.style.top = `${rowTop.toFixed(1)}px`;
+          preview.style.width = `${Math.max(4, x2 - x1).toFixed(1)}px`;
+          preview.style.height = `${rowH.toFixed(1)}px`;
+        };
+
+        const onUp = (me: MouseEvent) => {
+          window.removeEventListener("mousemove", onMove);
+          window.removeEventListener("mouseup", onUp);
+          preview?.remove();
+          preview = null;
+          if (didDrag) {
+            justDraggedAt = Date.now();
+            void this.openInlineEditor(
+              editLayer,
+              slot,
+              tab,
+              pageIndex,
+              para,
+              me,
+              false,
+              false,
+              { clientX: startX, clientY: startY }
+            );
+          }
+        };
+
+        window.addEventListener("mousemove", onMove);
+        window.addEventListener("mouseup", onUp);
+      });
+
       hit.addEventListener("click", (e) => {
         e.stopPropagation();
+        if (Date.now() - justDraggedAt < 80) {
+          justDraggedAt = 0;
+          return;
+        }
         void this.openInlineEditor(editLayer, slot, tab, pageIndex, para, e, false);
       });
       hit.addEventListener("dblclick", (e) => {
@@ -802,6 +894,50 @@ export class PdfViewer {
     return [start, end];
   }
 
+  private buildVisualLines(
+    text: string,
+    maxWidthPx: number,
+    fontCss: string
+  ): { startIdx: number; text: string }[] {
+    const ctx = this.measureCanvas.getContext("2d");
+    const result: { startIdx: number; text: string }[] = [];
+    if (!ctx || maxWidthPx <= 0) {
+      let pos = 0;
+      for (const ln of text.split("\n")) {
+        result.push({ startIdx: pos, text: ln });
+        pos += ln.length + 1;
+      }
+      return result;
+    }
+
+    ctx.font = fontCss;
+    let offset = 0;
+    const hardLines = text.split("\n");
+    for (const hard of hardLines) {
+      if (!hard) {
+        result.push({ startIdx: offset, text: "" });
+        offset += 1;
+        continue;
+      }
+      let curStart = 0;
+      let i = 0;
+      while (i < hard.length) {
+        const nextSpace = hard.indexOf(" ", i);
+        const tokenEnd = nextSpace === -1 ? hard.length : nextSpace + 1;
+        const candidate = hard.slice(curStart, tokenEnd);
+        if (ctx.measureText(candidate).width > maxWidthPx && i > curStart) {
+          result.push({ startIdx: offset + curStart, text: hard.slice(curStart, i) });
+          curStart = i;
+        } else {
+          i = tokenEnd;
+        }
+      }
+      result.push({ startIdx: offset + curStart, text: hard.slice(curStart) });
+      offset += hard.length + 1;
+    }
+    return result;
+  }
+
   private async openInlineEditor(
     editLayer: HTMLElement,
     slot: HTMLElement,
@@ -810,7 +946,8 @@ export class PdfViewer {
     para: EditableParagraph,
     clickEvent: MouseEvent,
     selectWord: boolean,
-    selectAll = false
+    selectAll = false,
+    dragStartEvent?: { clientX: number; clientY: number }
   ): Promise<void> {
     this.imageLayer.clearSelection();
     this.imageLayer.closeContextMenu();
@@ -827,7 +964,7 @@ export class PdfViewer {
       : Math.max(0, (para.lineHeightPt - para.fontSizePt) * 0.42);
     const initialTopPx = (pageDim.heightPt - para.boundsPt.top - baselineAdjustPt) * pxPerPt;
 
-    // If double-clicking the paragraph already open, just select the word instantaneously
+    // If interacting with the paragraph already open, update selection range accurately
     if (
       this.activeEdit &&
       this.activeEdit.paraId === para.id &&
@@ -835,11 +972,24 @@ export class PdfViewer {
     ) {
       const ta = this.activeEdit.textarea;
       const slotRect = slot.getBoundingClientRect();
-      const relX = clickEvent.clientX - (slotRect.left + parseFloat(ta.style.left || String(initialLeftPx)));
+      const taLeft = parseFloat(ta.style.left || String(initialLeftPx));
+      const taTop = parseFloat(ta.style.top || String(initialTopPx));
+      const taW = parseFloat(ta.style.width || "0");
       const fontCss = `${ta.style.fontStyle} ${ta.style.fontWeight} ${ta.style.fontSize} ${ta.style.fontFamily}`;
-      const charOffset = this.findCharOffsetAtPoint(ta.value, relX, fontCss);
+      const linePx = parseFloat(ta.style.lineHeight) || parseFloat(ta.style.fontSize || "14") * 1.15;
+      const vLines = ta.style.whiteSpace === "pre"
+        ? [{ startIdx: 0, text: ta.value }]
+        : this.buildVisualLines(ta.value, taW, fontCss);
+      const getOff = (cx: number, cy: number) => {
+        const row = Math.max(0, Math.min(vLines.length - 1, Math.floor((cy - (slotRect.top + taTop)) / Math.max(1, linePx))));
+        return vLines[row].startIdx + this.findCharOffsetAtPoint(vLines[row].text, cx - (slotRect.left + taLeft), fontCss);
+      };
+      const charOffset = getOff(clickEvent.clientX, clickEvent.clientY);
       ta.focus();
-      if (selectWord) {
+      if (dragStartEvent) {
+        const sOff = getOff(dragStartEvent.clientX, dragStartEvent.clientY);
+        ta.setSelectionRange(Math.min(sOff, charOffset), Math.max(sOff, charOffset));
+      } else if (selectWord) {
         const [ws, we] = this.getWordRangeAt(ta.value, charOffset);
         ta.setSelectionRange(ws, we);
       } else {
@@ -1135,7 +1285,18 @@ export class PdfViewer {
         boxFrame.appendChild(handle);
       }
 
+      const activeHits: HTMLElement[] = [];
+      editLayer.querySelectorAll<HTMLElement>(".edit-para-hit").forEach((el) => {
+        if (el.dataset.paraId === para.id) {
+          el.style.pointerEvents = "none";
+          activeHits.push(el);
+        }
+      });
+
       const cleanupEditor = () => {
+        for (const el of activeHits) {
+          el.style.pointerEvents = "";
+        }
         clearMask();
         boxFrame.remove();
         textarea.remove();
@@ -1509,12 +1670,27 @@ export class PdfViewer {
       };
 
       const slotRect = slot.getBoundingClientRect();
-      const relX = clickEvent.clientX - (slotRect.left + curLeftPx);
       const fontCss = `${isItalic ? "italic " : ""}${isBold ? "700 " : "400 "}${(fontSizePt * pxPerPt).toFixed(2)}px ${this.mapCssFontFamily(fontName)}`;
-      const charOffset = this.findCharOffsetAtPoint(para.text, relX, fontCss);
+      const linePx = parseFloat(textarea.style.lineHeight) || fontSizePt * pxPerPt * 1.15;
+      const visualLines = singleLineNoWrap
+        ? [{ startIdx: 0, text: para.text }]
+        : this.buildVisualLines(para.text, curWidthPx, fontCss);
+
+      const findOffsetAtClient = (cx: number, cy: number): number => {
+        const relY = cy - (slotRect.top + curTopPx);
+        const relX = cx - (slotRect.left + curLeftPx);
+        const row = Math.max(0, Math.min(visualLines.length - 1, Math.floor(relY / Math.max(1, linePx))));
+        const vLine = visualLines[row];
+        return vLine.startIdx + this.findCharOffsetAtPoint(vLine.text, relX, fontCss);
+      };
+
+      const charOffset = findOffsetAtClient(clickEvent.clientX, clickEvent.clientY);
 
       textarea.focus();
-      if (selectAll) {
+      if (dragStartEvent) {
+        const startOff = findOffsetAtClient(dragStartEvent.clientX, dragStartEvent.clientY);
+        textarea.setSelectionRange(Math.min(startOff, charOffset), Math.max(startOff, charOffset));
+      } else if (selectAll) {
         textarea.select();
       } else if (selectWord) {
         const [ws, we] = this.getWordRangeAt(para.text, charOffset);
@@ -1534,13 +1710,13 @@ export class PdfViewer {
       const span = document.createElement("span");
       span.className = "pdf-text-char";
       span.textContent = c.ch;
-      const w = Math.max(0.002, c.right - c.left);
-      const h = Math.max(0.005, c.bottom - c.top);
+      const w = Math.max(0.004, c.right - c.left);
+      const h = Math.max(0.008, c.bottom - c.top);
       span.style.left = `${(c.left * 100).toFixed(3)}%`;
       span.style.top = `${(c.top * 100).toFixed(3)}%`;
       span.style.width = `${(w * 100).toFixed(3)}%`;
       span.style.height = `${(h * 100).toFixed(3)}%`;
-      span.style.fontSize = `${Math.max(6, Math.round(h * layer.clientHeight * 0.9))}px`;
+      span.style.fontSize = `${Math.max(6, Math.round(h * layer.clientHeight * 0.92))}px`;
       frag.appendChild(span);
     }
     layer.appendChild(frag);
