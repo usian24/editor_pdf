@@ -17,6 +17,8 @@ pub fn run() {
             commands::document::save_document,
             commands::document::get_bookmarks,
             commands::document::search_text,
+            commands::document::undo_document,
+            commands::document::redo_document,
             commands::render::render_page,
             commands::render::render_page_excluding,
             commands::render::render_thumbnail,
@@ -29,8 +31,25 @@ pub fn run() {
             commands::pages::merge_documents,
             commands::content::extract_editable_paragraphs,
             commands::content::apply_paragraph_edit,
+            commands::content::add_text_box,
+            commands::content::move_paragraph,
             commands::content::apply_redactions,
+            commands::annotations::list_annotations,
+            commands::annotations::add_markup_annotation,
+            commands::annotations::add_ink_stroke,
+            commands::annotations::add_shape,
+            commands::annotations::add_sticky_note,
+            commands::annotations::update_sticky_note,
+            commands::annotations::delete_annotation,
+            commands::annotations::insert_image,
+            commands::annotations::insert_image_file,
+            commands::annotations::list_page_images,
+            commands::annotations::update_image_transform,
+            commands::annotations::delete_page_object,
+            commands::annotations::set_image_z_order,
+            commands::annotations::remove_image_white_bg,
+            commands::annotations::read_image_data_url,
         ])
         .run(tauri::generate_context!())
-        .expect("error al iniciar Editor PDF Ligero");
+        .expect("error al iniciar Scarlet PDF");
 }

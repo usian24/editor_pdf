@@ -1,11 +1,21 @@
+use crate::pdf_engine::annotations::{
+    add_ink_stroke_on_doc, add_markup_annotation_on_doc, add_shape_on_doc,
+    add_sticky_note_on_doc, delete_annotation_on_doc, delete_page_object_on_doc,
+    insert_image_file_on_doc, insert_image_on_doc, list_annotations_on_page,
+    list_page_images_on_page, remove_image_white_bg_on_doc, set_image_z_order_on_doc,
+    update_image_transform_on_doc, update_sticky_note_on_doc,
+};
 use crate::pdf_engine::cache::{RenderCache, RenderCacheKey};
 use crate::pdf_engine::text_reflow::{
-    apply_paragraph_edit_on_doc, apply_redactions_on_page, extract_paragraphs_from_page,
-    render_page_excluding_objects,
+    add_text_box_on_doc, apply_paragraph_edit_on_doc, apply_redactions_on_page,
+    extract_paragraphs_from_page, move_paragraph_on_doc, render_page_excluding_objects,
 };
 use crate::pdf_engine::types::{
-    BookmarkNode, DocumentInfo, EditableParagraph, NormalizedRect, PageDimension,
-    ParagraphEditRequest, PdfError, RectPt, SearchMatch, TextCharRect,
+    AddTextBoxRequest, AnnotationDto, BookmarkNode, DocumentInfo, EditableParagraph,
+    InkStrokeRequest, InsertImageFileRequest, InsertImageRequest, MarkupAnnotationRequest,
+    MoveParagraphRequest, NormalizedRect, PageDimension, PageImageDto, ParagraphEditRequest,
+    PdfError, RectPt, SearchMatch, ShapeRequest, StickyNoteRequest, TextCharRect,
+    UpdateImageTransformRequest,
 };
 use image::{ImageFormat, RgbaImage};
 use pdfium_render::prelude::*;
@@ -21,6 +31,8 @@ struct OpenDoc {
     password: Option<&'static str>,
     revision: u64,
     doc: PdfDocument<'static>,
+    undo_stack: Vec<Vec<u8>>,
+    redo_stack: Vec<Vec<u8>>,
 }
 
 enum WorkerCmd {
@@ -118,6 +130,110 @@ enum WorkerCmd {
         width_px: u32,
         hidden_object_indices: Vec<u32>,
         reply: oneshot::Sender<Result<Vec<u8>, PdfError>>,
+    },
+    AddTextBox {
+        doc_id: String,
+        page_index: u32,
+        req: AddTextBoxRequest,
+        reply: oneshot::Sender<Result<DocumentInfo, PdfError>>,
+    },
+    MoveParagraph {
+        doc_id: String,
+        page_index: u32,
+        req: MoveParagraphRequest,
+        reply: oneshot::Sender<Result<DocumentInfo, PdfError>>,
+    },
+    UndoDocument {
+        doc_id: String,
+        reply: oneshot::Sender<Result<DocumentInfo, PdfError>>,
+    },
+    RedoDocument {
+        doc_id: String,
+        reply: oneshot::Sender<Result<DocumentInfo, PdfError>>,
+    },
+    ListAnnotations {
+        doc_id: String,
+        page_index: u32,
+        reply: oneshot::Sender<Result<Vec<AnnotationDto>, PdfError>>,
+    },
+    AddMarkupAnnotation {
+        doc_id: String,
+        page_index: u32,
+        req: MarkupAnnotationRequest,
+        reply: oneshot::Sender<Result<DocumentInfo, PdfError>>,
+    },
+    AddInkStroke {
+        doc_id: String,
+        page_index: u32,
+        req: InkStrokeRequest,
+        reply: oneshot::Sender<Result<DocumentInfo, PdfError>>,
+    },
+    AddShape {
+        doc_id: String,
+        page_index: u32,
+        req: ShapeRequest,
+        reply: oneshot::Sender<Result<DocumentInfo, PdfError>>,
+    },
+    AddStickyNote {
+        doc_id: String,
+        page_index: u32,
+        req: StickyNoteRequest,
+        reply: oneshot::Sender<Result<DocumentInfo, PdfError>>,
+    },
+    UpdateStickyNote {
+        doc_id: String,
+        page_index: u32,
+        annot_index: u32,
+        contents: String,
+        reply: oneshot::Sender<Result<DocumentInfo, PdfError>>,
+    },
+    DeleteAnnotation {
+        doc_id: String,
+        page_index: u32,
+        annot_index: u32,
+        reply: oneshot::Sender<Result<DocumentInfo, PdfError>>,
+    },
+    InsertImage {
+        doc_id: String,
+        page_index: u32,
+        req: InsertImageRequest,
+        reply: oneshot::Sender<Result<DocumentInfo, PdfError>>,
+    },
+    InsertImageFile {
+        doc_id: String,
+        page_index: u32,
+        req: InsertImageFileRequest,
+        reply: oneshot::Sender<Result<DocumentInfo, PdfError>>,
+    },
+    ListPageImages {
+        doc_id: String,
+        page_index: u32,
+        reply: oneshot::Sender<Result<Vec<PageImageDto>, PdfError>>,
+    },
+    UpdateImageTransform {
+        doc_id: String,
+        page_index: u32,
+        req: UpdateImageTransformRequest,
+        reply: oneshot::Sender<Result<DocumentInfo, PdfError>>,
+    },
+    DeletePageObject {
+        doc_id: String,
+        page_index: u32,
+        object_index: u32,
+        reply: oneshot::Sender<Result<DocumentInfo, PdfError>>,
+    },
+    SetImageZOrder {
+        doc_id: String,
+        page_index: u32,
+        object_index: u32,
+        to_front: bool,
+        reply: oneshot::Sender<Result<DocumentInfo, PdfError>>,
+    },
+    RemoveImageWhiteBg {
+        doc_id: String,
+        page_index: u32,
+        object_index: u32,
+        reply: oneshot::Sender<Result<DocumentInfo, PdfError>>,
     },
 }
 
@@ -327,6 +443,194 @@ impl PdfEngineHandle {
                                         &hidden_object_indices,
                                     )
                                 });
+                            let _ = reply.send(res);
+                        }
+                        WorkerCmd::AddTextBox {
+                            doc_id,
+                            page_index,
+                            req,
+                            reply,
+                        } => {
+                            let res = handle_add_text_box(
+                                &mut docs,
+                                &mut cache,
+                                &doc_id,
+                                page_index,
+                                &req,
+                            );
+                            let _ = reply.send(res);
+                        }
+                        WorkerCmd::MoveParagraph {
+                            doc_id,
+                            page_index,
+                            req,
+                            reply,
+                        } => {
+                            let res = handle_move_paragraph(
+                                &mut docs,
+                                &mut cache,
+                                &doc_id,
+                                page_index,
+                                &req,
+                            );
+                            let _ = reply.send(res);
+                        }
+                        WorkerCmd::UndoDocument { doc_id, reply } => {
+                            let res = handle_undo(pdfium, &mut docs, &mut cache, &doc_id);
+                            let _ = reply.send(res);
+                        }
+                        WorkerCmd::RedoDocument { doc_id, reply } => {
+                            let res = handle_redo(pdfium, &mut docs, &mut cache, &doc_id);
+                            let _ = reply.send(res);
+                        }
+                        WorkerCmd::ListAnnotations {
+                            doc_id,
+                            page_index,
+                            reply,
+                        } => {
+                            let res = handle_list_annotations(&docs, &doc_id, page_index);
+                            let _ = reply.send(res);
+                        }
+                        WorkerCmd::AddMarkupAnnotation {
+                            doc_id,
+                            page_index,
+                            req,
+                            reply,
+                        } => {
+                            let res = mutate_with_undo(&mut docs, &mut cache, &doc_id, |doc| {
+                                add_markup_annotation_on_doc(doc, page_index, &req)
+                            });
+                            let _ = reply.send(res);
+                        }
+                        WorkerCmd::AddInkStroke {
+                            doc_id,
+                            page_index,
+                            req,
+                            reply,
+                        } => {
+                            let res = mutate_with_undo(&mut docs, &mut cache, &doc_id, |doc| {
+                                add_ink_stroke_on_doc(doc, page_index, &req)
+                            });
+                            let _ = reply.send(res);
+                        }
+                        WorkerCmd::AddShape {
+                            doc_id,
+                            page_index,
+                            req,
+                            reply,
+                        } => {
+                            let res = mutate_with_undo(&mut docs, &mut cache, &doc_id, |doc| {
+                                add_shape_on_doc(doc, page_index, &req)
+                            });
+                            let _ = reply.send(res);
+                        }
+                        WorkerCmd::AddStickyNote {
+                            doc_id,
+                            page_index,
+                            req,
+                            reply,
+                        } => {
+                            let res = mutate_with_undo(&mut docs, &mut cache, &doc_id, |doc| {
+                                add_sticky_note_on_doc(doc, page_index, &req)
+                            });
+                            let _ = reply.send(res);
+                        }
+                        WorkerCmd::UpdateStickyNote {
+                            doc_id,
+                            page_index,
+                            annot_index,
+                            contents,
+                            reply,
+                        } => {
+                            let res = mutate_with_undo(&mut docs, &mut cache, &doc_id, |doc| {
+                                update_sticky_note_on_doc(doc, page_index, annot_index, &contents)
+                            });
+                            let _ = reply.send(res);
+                        }
+                        WorkerCmd::DeleteAnnotation {
+                            doc_id,
+                            page_index,
+                            annot_index,
+                            reply,
+                        } => {
+                            let res = mutate_with_undo(&mut docs, &mut cache, &doc_id, |doc| {
+                                delete_annotation_on_doc(doc, page_index, annot_index)
+                            });
+                            let _ = reply.send(res);
+                        }
+                        WorkerCmd::InsertImage {
+                            doc_id,
+                            page_index,
+                            req,
+                            reply,
+                        } => {
+                            let res = mutate_with_undo(&mut docs, &mut cache, &doc_id, |doc| {
+                                insert_image_on_doc(doc, page_index, &req)
+                            });
+                            let _ = reply.send(res);
+                        }
+                        WorkerCmd::InsertImageFile {
+                            doc_id,
+                            page_index,
+                            req,
+                            reply,
+                        } => {
+                            let res = mutate_with_undo(&mut docs, &mut cache, &doc_id, |doc| {
+                                insert_image_file_on_doc(doc, page_index, &req)
+                            });
+                            let _ = reply.send(res);
+                        }
+                        WorkerCmd::ListPageImages {
+                            doc_id,
+                            page_index,
+                            reply,
+                        } => {
+                            let res = handle_list_page_images(&docs, &doc_id, page_index);
+                            let _ = reply.send(res);
+                        }
+                        WorkerCmd::UpdateImageTransform {
+                            doc_id,
+                            page_index,
+                            req,
+                            reply,
+                        } => {
+                            let res = mutate_with_undo(&mut docs, &mut cache, &doc_id, |doc| {
+                                update_image_transform_on_doc(doc, page_index, &req)
+                            });
+                            let _ = reply.send(res);
+                        }
+                        WorkerCmd::DeletePageObject {
+                            doc_id,
+                            page_index,
+                            object_index,
+                            reply,
+                        } => {
+                            let res = mutate_with_undo(&mut docs, &mut cache, &doc_id, |doc| {
+                                delete_page_object_on_doc(doc, page_index, object_index)
+                            });
+                            let _ = reply.send(res);
+                        }
+                        WorkerCmd::SetImageZOrder {
+                            doc_id,
+                            page_index,
+                            object_index,
+                            to_front,
+                            reply,
+                        } => {
+                            let res = mutate_with_undo(&mut docs, &mut cache, &doc_id, |doc| {
+                                set_image_z_order_on_doc(doc, page_index, object_index, to_front)
+                            });
+                            let _ = reply.send(res);
+                        }
+                        WorkerCmd::RemoveImageWhiteBg {
+                            doc_id,
+                            page_index,
+                            object_index,
+                            reply,
+                        } => {
+                            let res = mutate_with_undo(&mut docs, &mut cache, &doc_id, |doc| {
+                                remove_image_white_bg_on_doc(doc, page_index, object_index)
+                            });
                             let _ = reply.send(res);
                         }
                     }
@@ -574,6 +878,256 @@ impl PdfEngineHandle {
         })
         .await
     }
+
+    pub async fn add_text_box(
+        &self,
+        doc_id: String,
+        page_index: u32,
+        req: AddTextBoxRequest,
+    ) -> Result<DocumentInfo, PdfError> {
+        self.call(|reply| WorkerCmd::AddTextBox {
+            doc_id,
+            page_index,
+            req,
+            reply,
+        })
+        .await
+    }
+
+    pub async fn move_paragraph(
+        &self,
+        doc_id: String,
+        page_index: u32,
+        req: MoveParagraphRequest,
+    ) -> Result<DocumentInfo, PdfError> {
+        self.call(|reply| WorkerCmd::MoveParagraph {
+            doc_id,
+            page_index,
+            req,
+            reply,
+        })
+        .await
+    }
+
+    pub async fn undo_document(&self, doc_id: String) -> Result<DocumentInfo, PdfError> {
+        self.call(|reply| WorkerCmd::UndoDocument { doc_id, reply })
+            .await
+    }
+
+    pub async fn redo_document(&self, doc_id: String) -> Result<DocumentInfo, PdfError> {
+        self.call(|reply| WorkerCmd::RedoDocument { doc_id, reply })
+            .await
+    }
+
+    pub async fn list_annotations(
+        &self,
+        doc_id: String,
+        page_index: u32,
+    ) -> Result<Vec<AnnotationDto>, PdfError> {
+        self.call(|reply| WorkerCmd::ListAnnotations {
+            doc_id,
+            page_index,
+            reply,
+        })
+        .await
+    }
+
+    pub async fn add_markup_annotation(
+        &self,
+        doc_id: String,
+        page_index: u32,
+        req: MarkupAnnotationRequest,
+    ) -> Result<DocumentInfo, PdfError> {
+        self.call(|reply| WorkerCmd::AddMarkupAnnotation {
+            doc_id,
+            page_index,
+            req,
+            reply,
+        })
+        .await
+    }
+
+    pub async fn add_ink_stroke(
+        &self,
+        doc_id: String,
+        page_index: u32,
+        req: InkStrokeRequest,
+    ) -> Result<DocumentInfo, PdfError> {
+        self.call(|reply| WorkerCmd::AddInkStroke {
+            doc_id,
+            page_index,
+            req,
+            reply,
+        })
+        .await
+    }
+
+    pub async fn add_shape(
+        &self,
+        doc_id: String,
+        page_index: u32,
+        req: ShapeRequest,
+    ) -> Result<DocumentInfo, PdfError> {
+        self.call(|reply| WorkerCmd::AddShape {
+            doc_id,
+            page_index,
+            req,
+            reply,
+        })
+        .await
+    }
+
+    pub async fn add_sticky_note(
+        &self,
+        doc_id: String,
+        page_index: u32,
+        req: StickyNoteRequest,
+    ) -> Result<DocumentInfo, PdfError> {
+        self.call(|reply| WorkerCmd::AddStickyNote {
+            doc_id,
+            page_index,
+            req,
+            reply,
+        })
+        .await
+    }
+
+    pub async fn update_sticky_note(
+        &self,
+        doc_id: String,
+        page_index: u32,
+        annot_index: u32,
+        contents: String,
+    ) -> Result<DocumentInfo, PdfError> {
+        self.call(|reply| WorkerCmd::UpdateStickyNote {
+            doc_id,
+            page_index,
+            annot_index,
+            contents,
+            reply,
+        })
+        .await
+    }
+
+    pub async fn delete_annotation(
+        &self,
+        doc_id: String,
+        page_index: u32,
+        annot_index: u32,
+    ) -> Result<DocumentInfo, PdfError> {
+        self.call(|reply| WorkerCmd::DeleteAnnotation {
+            doc_id,
+            page_index,
+            annot_index,
+            reply,
+        })
+        .await
+    }
+
+    pub async fn insert_image(
+        &self,
+        doc_id: String,
+        page_index: u32,
+        req: InsertImageRequest,
+    ) -> Result<DocumentInfo, PdfError> {
+        self.call(|reply| WorkerCmd::InsertImage {
+            doc_id,
+            page_index,
+            req,
+            reply,
+        })
+        .await
+    }
+
+    pub async fn insert_image_file(
+        &self,
+        doc_id: String,
+        page_index: u32,
+        req: InsertImageFileRequest,
+    ) -> Result<DocumentInfo, PdfError> {
+        self.call(|reply| WorkerCmd::InsertImageFile {
+            doc_id,
+            page_index,
+            req,
+            reply,
+        })
+        .await
+    }
+
+    pub async fn list_page_images(
+        &self,
+        doc_id: String,
+        page_index: u32,
+    ) -> Result<Vec<PageImageDto>, PdfError> {
+        self.call(|reply| WorkerCmd::ListPageImages {
+            doc_id,
+            page_index,
+            reply,
+        })
+        .await
+    }
+
+    pub async fn update_image_transform(
+        &self,
+        doc_id: String,
+        page_index: u32,
+        req: UpdateImageTransformRequest,
+    ) -> Result<DocumentInfo, PdfError> {
+        self.call(|reply| WorkerCmd::UpdateImageTransform {
+            doc_id,
+            page_index,
+            req,
+            reply,
+        })
+        .await
+    }
+
+    pub async fn delete_page_object(
+        &self,
+        doc_id: String,
+        page_index: u32,
+        object_index: u32,
+    ) -> Result<DocumentInfo, PdfError> {
+        self.call(|reply| WorkerCmd::DeletePageObject {
+            doc_id,
+            page_index,
+            object_index,
+            reply,
+        })
+        .await
+    }
+
+    pub async fn set_image_z_order(
+        &self,
+        doc_id: String,
+        page_index: u32,
+        object_index: u32,
+        to_front: bool,
+    ) -> Result<DocumentInfo, PdfError> {
+        self.call(|reply| WorkerCmd::SetImageZOrder {
+            doc_id,
+            page_index,
+            object_index,
+            to_front,
+            reply,
+        })
+        .await
+    }
+
+    pub async fn remove_image_white_bg(
+        &self,
+        doc_id: String,
+        page_index: u32,
+        object_index: u32,
+    ) -> Result<DocumentInfo, PdfError> {
+        self.call(|reply| WorkerCmd::RemoveImageWhiteBg {
+            doc_id,
+            page_index,
+            object_index,
+            reply,
+        })
+        .await
+    }
 }
 
 fn reply_init_error(cmd: WorkerCmd, msg: &str) {
@@ -605,7 +1159,29 @@ fn reply_init_error(cmd: WorkerCmd, msg: &str) {
         | WorkerCmd::InsertBlankPage { reply, .. }
         | WorkerCmd::ReorderPages { reply, .. }
         | WorkerCmd::ApplyParagraphEdit { reply, .. }
-        | WorkerCmd::ApplyRedactions { reply, .. } => {
+        | WorkerCmd::ApplyRedactions { reply, .. }
+        | WorkerCmd::AddTextBox { reply, .. }
+        | WorkerCmd::MoveParagraph { reply, .. }
+        | WorkerCmd::UndoDocument { reply, .. }
+        | WorkerCmd::RedoDocument { reply, .. }
+        | WorkerCmd::AddMarkupAnnotation { reply, .. }
+        | WorkerCmd::AddInkStroke { reply, .. }
+        | WorkerCmd::AddShape { reply, .. }
+        | WorkerCmd::AddStickyNote { reply, .. }
+        | WorkerCmd::UpdateStickyNote { reply, .. }
+        | WorkerCmd::DeleteAnnotation { reply, .. }
+        | WorkerCmd::InsertImage { reply, .. }
+        | WorkerCmd::InsertImageFile { reply, .. }
+        | WorkerCmd::UpdateImageTransform { reply, .. }
+        | WorkerCmd::DeletePageObject { reply, .. }
+        | WorkerCmd::SetImageZOrder { reply, .. }
+        | WorkerCmd::RemoveImageWhiteBg { reply, .. } => {
+            let _ = reply.send(Err(err));
+        }
+        WorkerCmd::ListAnnotations { reply, .. } => {
+            let _ = reply.send(Err(err));
+        }
+        WorkerCmd::ListPageImages { reply, .. } => {
             let _ = reply.send(Err(err));
         }
         WorkerCmd::ExtractEditableParagraphs { reply, .. } => {
@@ -691,6 +1267,18 @@ fn build_doc_info(doc_id: &str, open: &OpenDoc) -> DocumentInfo {
         page_count: count,
         pages,
         revision: open.revision,
+        can_undo: !open.undo_stack.is_empty(),
+        can_redo: !open.redo_stack.is_empty(),
+    }
+}
+
+fn push_undo_snapshot(open: &mut OpenDoc) {
+    if let Ok(bytes) = open.doc.save_to_bytes() {
+        open.undo_stack.push(bytes);
+        if open.undo_stack.len() > 25 {
+            open.undo_stack.remove(0);
+        }
+        open.redo_stack.clear();
     }
 }
 
@@ -712,6 +1300,8 @@ fn handle_open(
         password: leaked_pw,
         revision: 1,
         doc,
+        undo_stack: Vec::new(),
+        redo_stack: Vec::new(),
     };
     let info = build_doc_info(&doc_id, &open);
     docs.insert(doc_id, open);
@@ -725,16 +1315,23 @@ fn handle_save(
     doc_id: &str,
     target_path: Option<String>,
 ) -> Result<DocumentInfo, PdfError> {
-    let (final_dest, tmp_path, pass, next_rev) = {
+    let (final_dest, tmp_path, pass, next_rev, undo_stack, redo_stack) = {
         let open = docs
-            .get(doc_id)
+            .get_mut(doc_id)
             .ok_or_else(|| PdfError::DocumentNotFound(doc_id.to_string()))?;
         let dest = target_path.unwrap_or_else(|| open.path.clone());
         let tmp = format!("{dest}.{}.tmp", Uuid::new_v4());
         open.doc
             .save_to_file(&tmp)
             .map_err(|e| PdfError::Pdfium(format!("{e:?}")))?;
-        (dest, tmp, open.password, open.revision + 1)
+        (
+            dest,
+            tmp,
+            open.password,
+            open.revision + 1,
+            std::mem::take(&mut open.undo_stack),
+            std::mem::take(&mut open.redo_stack),
+        )
     };
 
     // Drop existing document handle before replacing file on Windows
@@ -753,6 +1350,8 @@ fn handle_save(
         password: pass,
         revision: next_rev,
         doc: reopened,
+        undo_stack,
+        redo_stack,
     };
     let info = build_doc_info(doc_id, &open);
     docs.insert(doc_id.to_string(), open);
@@ -805,15 +1404,24 @@ fn handle_render(
     let h = bitmap.height() as u32;
     let rgba = bitmap.as_rgba_bytes();
 
-    let img = RgbaImage::from_raw(w, h, rgba)
-        .ok_or_else(|| PdfError::ImageEncode("Buffer RGBA inválido".to_string()))?;
+    let payload = if is_thumb {
+        let img = RgbaImage::from_raw(w, h, rgba)
+            .ok_or_else(|| PdfError::ImageEncode("Buffer RGBA inválido".to_string()))?;
+        let mut png_bytes = Vec::new();
+        img.write_to(&mut Cursor::new(&mut png_bytes), ImageFormat::Png)
+            .map_err(|e| PdfError::ImageEncode(e.to_string()))?;
+        png_bytes
+    } else {
+        // Zero-compression raw RGBA frame: [u32 width_le, u32 height_le, ...rgba]
+        let mut frame = Vec::with_capacity(8 + rgba.len());
+        frame.extend_from_slice(&w.to_le_bytes());
+        frame.extend_from_slice(&h.to_le_bytes());
+        frame.extend_from_slice(&rgba);
+        frame
+    };
 
-    let mut png_bytes = Vec::new();
-    img.write_to(&mut Cursor::new(&mut png_bytes), ImageFormat::Png)
-        .map_err(|e| PdfError::ImageEncode(e.to_string()))?;
-
-    cache.insert(cache_key, png_bytes.clone());
-    Ok(png_bytes)
+    cache.insert(cache_key, payload.clone());
+    Ok(payload)
 }
 
 fn handle_text_layout(
@@ -969,6 +1577,7 @@ fn handle_rotate(
     let open = docs
         .get_mut(doc_id)
         .ok_or_else(|| PdfError::DocumentNotFound(doc_id.to_string()))?;
+    push_undo_snapshot(open);
 
     for &p in pages {
         let idx = u16::try_from(p).map_err(|_| PdfError::InvalidPage(p))?;
@@ -1008,6 +1617,7 @@ fn handle_delete(
     let open = docs
         .get_mut(doc_id)
         .ok_or_else(|| PdfError::DocumentNotFound(doc_id.to_string()))?;
+    push_undo_snapshot(open);
 
     let mut sorted = pages.to_vec();
     sorted.sort_unstable();
@@ -1046,6 +1656,7 @@ fn handle_insert_blank(
     let open = docs
         .get_mut(doc_id)
         .ok_or_else(|| PdfError::DocumentNotFound(doc_id.to_string()))?;
+    push_undo_snapshot(open);
 
     let len = open.doc.pages().len();
     let idx = (at_index as u16).min(len);
@@ -1079,6 +1690,7 @@ fn handle_reorder(
         return Err(PdfError::InvalidPage(from_index.max(to_index)));
     }
     if from_index != to_index {
+        push_undo_snapshot(open);
         let mut temp_doc = pdfium
             .create_new_pdf()
             .map_err(|e| PdfError::Pdfium(format!("{e:?}")))?;
@@ -1189,6 +1801,7 @@ fn handle_apply_paragraph_edit(
         .get_mut(doc_id)
         .ok_or_else(|| PdfError::DocumentNotFound(doc_id.to_string()))?;
 
+    push_undo_snapshot(open);
     apply_paragraph_edit_on_doc(&mut open.doc, page_index, edit)?;
     open.revision += 1;
     cache.invalidate_doc(doc_id);
@@ -1206,6 +1819,7 @@ fn handle_apply_redactions(
         .get_mut(doc_id)
         .ok_or_else(|| PdfError::DocumentNotFound(doc_id.to_string()))?;
 
+    push_undo_snapshot(open);
     let idx = u16::try_from(page_index).map_err(|_| PdfError::InvalidPage(page_index))?;
     {
         let mut page = open
@@ -1219,4 +1833,156 @@ fn handle_apply_redactions(
     open.revision += 1;
     cache.invalidate_doc(doc_id);
     Ok(build_doc_info(doc_id, open))
+}
+
+fn handle_add_text_box(
+    docs: &mut HashMap<String, OpenDoc>,
+    cache: &mut RenderCache,
+    doc_id: &str,
+    page_index: u32,
+    req: &AddTextBoxRequest,
+) -> Result<DocumentInfo, PdfError> {
+    let open = docs
+        .get_mut(doc_id)
+        .ok_or_else(|| PdfError::DocumentNotFound(doc_id.to_string()))?;
+
+    push_undo_snapshot(open);
+    add_text_box_on_doc(&mut open.doc, page_index, req)?;
+    open.revision += 1;
+    cache.invalidate_doc(doc_id);
+    Ok(build_doc_info(doc_id, open))
+}
+
+fn handle_move_paragraph(
+    docs: &mut HashMap<String, OpenDoc>,
+    cache: &mut RenderCache,
+    doc_id: &str,
+    page_index: u32,
+    req: &MoveParagraphRequest,
+) -> Result<DocumentInfo, PdfError> {
+    let open = docs
+        .get_mut(doc_id)
+        .ok_or_else(|| PdfError::DocumentNotFound(doc_id.to_string()))?;
+
+    push_undo_snapshot(open);
+    move_paragraph_on_doc(&mut open.doc, page_index, req)?;
+    open.revision += 1;
+    cache.invalidate_doc(doc_id);
+    Ok(build_doc_info(doc_id, open))
+}
+
+fn handle_undo(
+    pdfium: &'static Pdfium,
+    docs: &mut HashMap<String, OpenDoc>,
+    cache: &mut RenderCache,
+    doc_id: &str,
+) -> Result<DocumentInfo, PdfError> {
+    let open = docs
+        .get_mut(doc_id)
+        .ok_or_else(|| PdfError::DocumentNotFound(doc_id.to_string()))?;
+
+    let prev_bytes = open
+        .undo_stack
+        .pop()
+        .ok_or_else(|| PdfError::Pdfium("No hay cambios para deshacer".to_string()))?;
+
+    if let Ok(curr_bytes) = open.doc.save_to_bytes() {
+        open.redo_stack.push(curr_bytes);
+    }
+
+    let restored = pdfium
+        .load_pdf_from_byte_vec(prev_bytes, open.password)
+        .map_err(|e| PdfError::OpenFailed(format!("{e:?}")))?;
+
+    open.doc = restored;
+    open.revision += 1;
+    cache.invalidate_doc(doc_id);
+    Ok(build_doc_info(doc_id, open))
+}
+
+fn handle_redo(
+    pdfium: &'static Pdfium,
+    docs: &mut HashMap<String, OpenDoc>,
+    cache: &mut RenderCache,
+    doc_id: &str,
+) -> Result<DocumentInfo, PdfError> {
+    let open = docs
+        .get_mut(doc_id)
+        .ok_or_else(|| PdfError::DocumentNotFound(doc_id.to_string()))?;
+
+    let next_bytes = open
+        .redo_stack
+        .pop()
+        .ok_or_else(|| PdfError::Pdfium("No hay cambios para rehacer".to_string()))?;
+
+    if let Ok(curr_bytes) = open.doc.save_to_bytes() {
+        open.undo_stack.push(curr_bytes);
+    }
+
+    let restored = pdfium
+        .load_pdf_from_byte_vec(next_bytes, open.password)
+        .map_err(|e| PdfError::OpenFailed(format!("{e:?}")))?;
+
+    open.doc = restored;
+    open.revision += 1;
+    cache.invalidate_doc(doc_id);
+    Ok(build_doc_info(doc_id, open))
+}
+
+fn mutate_with_undo(
+    docs: &mut HashMap<String, OpenDoc>,
+    cache: &mut RenderCache,
+    doc_id: &str,
+    op: impl FnOnce(&mut PdfDocument<'static>) -> Result<(), PdfError>,
+) -> Result<DocumentInfo, PdfError> {
+    let open = docs
+        .get_mut(doc_id)
+        .ok_or_else(|| PdfError::DocumentNotFound(doc_id.to_string()))?;
+
+    let prev_bytes = open.doc.save_to_bytes().ok();
+    op(&mut open.doc)?;
+    if let Some(bytes) = prev_bytes {
+        open.undo_stack.push(bytes);
+        if open.undo_stack.len() > 25 {
+            open.undo_stack.remove(0);
+        }
+        open.redo_stack.clear();
+    }
+    open.revision += 1;
+    cache.invalidate_doc(doc_id);
+    Ok(build_doc_info(doc_id, open))
+}
+
+fn handle_list_annotations(
+    docs: &HashMap<String, OpenDoc>,
+    doc_id: &str,
+    page_index: u32,
+) -> Result<Vec<AnnotationDto>, PdfError> {
+    let open = docs
+        .get(doc_id)
+        .ok_or_else(|| PdfError::DocumentNotFound(doc_id.to_string()))?;
+    let idx = u16::try_from(page_index).map_err(|_| PdfError::InvalidPage(page_index))?;
+    let page = open
+        .doc
+        .pages()
+        .get(idx)
+        .map_err(|_| PdfError::InvalidPage(page_index))?;
+    Ok(list_annotations_on_page(&page))
+}
+
+fn handle_list_page_images(
+    docs: &HashMap<String, OpenDoc>,
+    doc_id: &str,
+    page_index: u32,
+) -> Result<Vec<PageImageDto>, PdfError> {
+    let open = docs
+        .get(doc_id)
+        .ok_or_else(|| PdfError::DocumentNotFound(doc_id.to_string()))?;
+    let idx = u16::try_from(page_index).map_err(|_| PdfError::InvalidPage(page_index))?;
+    let page = open
+        .doc
+        .pages()
+        .get(idx)
+        .map_err(|_| PdfError::InvalidPage(page_index))?;
+    Ok(list_page_images_on_page(&page))
 }

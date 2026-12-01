@@ -1,9 +1,8 @@
 use crate::pdf_engine::types::{
-    EditableParagraph, NormalizedRect, ParagraphEditRequest, PdfError, RectPt,
+    AddTextBoxRequest, EditableParagraph, MoveParagraphRequest, NormalizedRect,
+    ParagraphEditRequest, PdfError, RectPt,
 };
-use image::{ImageFormat, RgbaImage};
 use pdfium_render::prelude::*;
-use std::io::Cursor;
 use std::path::PathBuf;
 
 #[derive(Debug, Clone)]
@@ -179,6 +178,7 @@ struct TextFrag {
     right: f32,
     top: f32,
     bottom: f32,
+    baseline_y: f32,
     font_size: f32,
     font_name: String,
     is_bold: bool,
@@ -200,6 +200,7 @@ struct TextLine {
     right: f32,
     top: f32,
     bottom: f32,
+    baseline_y: f32,
     font_size: f32,
     font_name: String,
     is_bold: bool,
@@ -249,6 +250,17 @@ fn starts_with_bullet(text: &str) -> bool {
         || trimmed.starts_with("▪ ")
 }
 
+fn strip_font_subset_prefix(name: &str) -> String {
+    match name.split_once('+') {
+        Some((prefix, rest))
+            if prefix.len() == 6 && prefix.chars().all(|c| c.is_ascii_uppercase()) =>
+        {
+            rest.to_string()
+        }
+        _ => name.to_string(),
+    }
+}
+
 fn base_font_family(name: &str) -> &'static str {
     let lower = name.to_ascii_lowercase();
     if lower.contains("times") || lower.contains("serif") || lower.contains("georgia") {
@@ -283,8 +295,17 @@ pub fn extract_paragraphs_from_page(
         };
         let rect = quad.to_rect();
         let font = text_obj.font();
+        let clean_font_name = strip_font_subset_prefix(&font.name());
+        let font_lower = clean_font_name.to_ascii_lowercase();
         let font_size = text_obj.scaled_font_size().value.max(4.0);
         let color = obj.fill_color().unwrap_or(PdfColor::BLACK);
+        let matrix = obj.matrix().ok();
+        let baseline_y = matrix
+            .as_ref()
+            .map(|m| m.f())
+            .filter(|&fy| fy >= rect.bottom().value - font_size * 0.35 && fy <= rect.top().value + font_size * 0.35)
+            .unwrap_or(rect.bottom().value + font_size * 0.21);
+        let shear_italic = matrix.as_ref().map(|m| m.c().abs() > 0.08).unwrap_or(false);
 
         frags.push(TextFrag {
             object_index: idx as u32,
@@ -293,13 +314,19 @@ pub fn extract_paragraphs_from_page(
             right: rect.right().value,
             top: rect.top().value,
             bottom: rect.bottom().value,
+            baseline_y,
             font_size,
-            font_name: font.name(),
+            font_name: clean_font_name,
             is_bold: is_bold_weight(font.weight())
-                || font.name().to_ascii_lowercase().contains("bold"),
+                || font_lower.contains("bold")
+                || font_lower.contains("black")
+                || font_lower.contains("heavy")
+                || font_lower.contains("semibold")
+                || font_lower.contains("demi"),
             is_italic: font.is_italic()
-                || font.name().to_ascii_lowercase().contains("italic")
-                || font.name().to_ascii_lowercase().contains("oblique"),
+                || shear_italic
+                || font_lower.contains("italic")
+                || font_lower.contains("oblique"),
             color_hex: color_to_hex(color),
         });
     }
@@ -365,6 +392,7 @@ pub fn extract_paragraphs_from_page(
                 right: frag.right,
                 top: frag.top,
                 bottom: frag.bottom,
+                baseline_y: frag.baseline_y,
                 font_size: frag.font_size,
                 font_name: frag.font_name,
                 is_bold: frag.is_bold,
@@ -449,6 +477,7 @@ pub fn extract_paragraphs_from_page(
         let mut bottom = f32::MAX;
 
         let mut combined_text = String::new();
+        let mut line_norm_rects = Vec::with_capacity(acc.lines.len());
         let mut step_sum = 0.0f32;
         let mut step_count = 0usize;
 
@@ -458,6 +487,13 @@ pub fn extract_paragraphs_from_page(
             right = right.max(line.right);
             top = top.max(line.top);
             bottom = bottom.min(line.bottom);
+
+            line_norm_rects.push(NormalizedRect {
+                left: (line.left / page_width).clamp(0.0, 1.0),
+                right: (line.right / page_width).clamp(0.0, 1.0),
+                top: (1.0 - (line.top / page_height)).clamp(0.0, 1.0),
+                bottom: (1.0 - (line.bottom / page_height)).clamp(0.0, 1.0),
+            });
 
             if i > 0 {
                 let prev = &acc.lines[i - 1];
@@ -495,6 +531,12 @@ pub fn extract_paragraphs_from_page(
             box_width.max(40.0)
         };
 
+        let in_table_cell = barriers.horizontals.iter().any(|h| {
+            h.y <= bottom + 1.0 && (bottom - h.y) <= first.font_size * 2.5 && h.x_max >= left && h.x_min <= right
+        }) || barriers.verticals.iter().any(|v| {
+            v.x > left + 6.0 && (v.x - left) <= page_width * 0.85 && v.y_max >= bottom && v.y_min <= top
+        });
+
         let norm_bounds = NormalizedRect {
             left: (left / page_width).clamp(0.0, 1.0),
             right: (right / page_width).clamp(0.0, 1.0),
@@ -513,6 +555,9 @@ pub fn extract_paragraphs_from_page(
                 bottom,
             },
             norm_bounds,
+            line_norm_rects,
+            baseline_y_pt: first.baseline_y,
+            in_table_cell,
             max_width_pt,
             font_size_pt: first.font_size,
             line_height_pt,
@@ -595,15 +640,12 @@ pub fn render_page_excluding_objects(
     }
 
     let (w, h, rgba) = render_data?;
+    let mut frame = Vec::with_capacity(8 + rgba.len());
+    frame.extend_from_slice(&w.to_le_bytes());
+    frame.extend_from_slice(&h.to_le_bytes());
+    frame.extend_from_slice(&rgba);
 
-    let img = RgbaImage::from_raw(w, h, rgba)
-        .ok_or_else(|| PdfError::ImageEncode("Buffer RGBA inválido".to_string()))?;
-
-    let mut png_bytes = Vec::new();
-    img.write_to(&mut Cursor::new(&mut png_bytes), ImageFormat::Png)
-        .map_err(|e| PdfError::ImageEncode(e.to_string()))?;
-
-    Ok(png_bytes)
+    Ok(frame)
 }
 
 /// Resolves the best Windows TrueType Unicode font matching the original PDF font style,
@@ -615,64 +657,60 @@ fn resolve_font_token(
     is_italic: bool,
 ) -> PdfFontToken {
     let lower = font_name.to_ascii_lowercase();
-    let is_serif = lower.contains("times")
-        || lower.contains("serif")
-        || lower.contains("georgia")
-        || lower.contains("garamond")
-        || lower.contains("cambria");
-    let is_mono =
-        lower.contains("courier") || lower.contains("consolas") || lower.contains("mono");
 
-    let candidate_file = if is_serif {
-        match (is_bold, is_italic) {
-            (true, true) => "timesbi.ttf",
-            (true, false) => "timesbd.ttf",
-            (false, true) => "timesi.ttf",
-            (false, false) => "times.ttf",
-        }
-    } else if is_mono {
-        match (is_bold, is_italic) {
-            (true, true) => "courbi.ttf",
-            (true, false) => "courbd.ttf",
-            (false, true) => "couri.ttf",
-            (false, false) => "cour.ttf",
-        }
-    } else if lower.contains("calibri") {
-        match (is_bold, is_italic) {
-            (true, true) => "calibriz.ttf",
-            (true, false) => "calibrib.ttf",
-            (false, true) => "calibrii.ttf",
-            (false, false) => "calibri.ttf",
-        }
-    } else {
-        match (is_bold, is_italic) {
+    // [regular, bold, italic, bold_italic]
+    const FONT_FAMILIES: &[(&[&str], [&str; 4])] = &[
+        (&["arial narrow", "arialnarrow", "arialn"], ["ARIALN.TTF", "ARIALNB.TTF", "ARIALNI.TTF", "ARIALNBI.TTF"]),
+        (&["calibri light", "calibril"], ["calibril.ttf", "calibrib.ttf", "calibrili.ttf", "calibriz.ttf"]),
+        (&["calibri"], ["calibri.ttf", "calibrib.ttf", "calibrii.ttf", "calibriz.ttf"]),
+        (&["verdana"], ["verdana.ttf", "verdanab.ttf", "verdanai.ttf", "verdanaz.ttf"]),
+        (&["tahoma"], ["tahoma.ttf", "tahomabd.ttf", "tahoma.ttf", "tahomabd.ttf"]),
+        (&["segoe"], ["segoeui.ttf", "segoeuib.ttf", "segoeuii.ttf", "segoeuiz.ttf"]),
+        (&["trebuchet", "trebuc"], ["trebuc.ttf", "trebucbd.ttf", "trebucit.ttf", "trebucbi.ttf"]),
+        (&["georgia"], ["georgia.ttf", "georgiab.ttf", "georgiai.ttf", "georgiaz.ttf"]),
+        (&["candara"], ["Candara.ttf", "Candarab.ttf", "Candarai.ttf", "Candaraz.ttf"]),
+        (&["consola"], ["consola.ttf", "consolab.ttf", "consolai.ttf", "consolaz.ttf"]),
+        (&["times", "serif", "garamond"], ["times.ttf", "timesbd.ttf", "timesi.ttf", "timesbi.ttf"]),
+        (&["courier", "mono"], ["cour.ttf", "courbd.ttf", "couri.ttf", "courbi.ttf"]),
+    ];
+
+    let style_idx = match (is_bold, is_italic) {
+        (false, false) => 0,
+        (true, false) => 1,
+        (false, true) => 2,
+        (true, true) => 3,
+    };
+
+    let matched = FONT_FAMILIES
+        .iter()
+        .find(|(keys, _)| keys.iter().any(|k| lower.contains(k)))
+        .map(|(_, files)| files[style_idx])
+        .unwrap_or(match (is_bold, is_italic) {
             (true, true) => "arialbi.ttf",
             (true, false) => "arialbd.ttf",
             (false, true) => "ariali.ttf",
             (false, false) => "arial.ttf",
-        }
-    };
+        });
 
-    let win_fonts = PathBuf::from(r"C:\Windows\Fonts").join(candidate_file);
-    if win_fonts.exists() {
-        if let Ok(token) = doc.fonts_mut().load_true_type_from_file(&win_fonts, true) {
+    let fonts_dir = PathBuf::from(r"C:\Windows\Fonts");
+    let win_font = fonts_dir.join(matched);
+    if win_font.exists() {
+        if let Ok(token) = doc.fonts_mut().load_true_type_from_file(&win_font, true) {
             return token;
         }
     }
 
-    let fallback_arial = PathBuf::from(r"C:\Windows\Fonts\arial.ttf");
+    let fallback_arial = fonts_dir.join("arial.ttf");
     if fallback_arial.exists() {
-        if let Ok(token) = doc
-            .fonts_mut()
-            .load_true_type_from_file(&fallback_arial, true)
-        {
+        if let Ok(token) = doc.fonts_mut().load_true_type_from_file(&fallback_arial, true) {
             return token;
         }
     }
 
-    if is_serif {
+    let family = base_font_family(font_name);
+    if family == "serif" {
         doc.fonts_mut().times_roman()
-    } else if is_mono {
+    } else if family == "mono" {
         doc.fonts_mut().courier()
     } else {
         doc.fonts_mut().helvetica()
@@ -747,13 +785,17 @@ pub fn apply_paragraph_edit_on_doc(
 ) -> Result<(), PdfError> {
     let idx = u16::try_from(page_index).map_err(|_| PdfError::InvalidPage(page_index))?;
     let font_token = resolve_font_token(doc, &req.font_name, req.is_bold, req.is_italic);
-    let wrapped_lines = wrap_text_lines(
-        doc,
-        &req.new_text,
-        font_token,
-        req.font_size_pt,
-        req.max_width_pt,
-    );
+    let wrapped_lines = if req.single_line_no_wrap && !req.new_text.contains('\n') {
+        vec![req.new_text.trim_end().to_string()]
+    } else {
+        wrap_text_lines(
+            doc,
+            &req.new_text,
+            font_token,
+            req.font_size_pt,
+            req.max_width_pt,
+        )
+    };
     let fill_color = parse_hex_color(&req.color_hex);
     let line_widths: Vec<f32> = wrapped_lines
         .iter()
@@ -781,7 +823,11 @@ pub fn apply_paragraph_edit_on_doc(
     }
 
     if !req.new_text.trim().is_empty() {
-        let first_baseline_y = req.bounds_pt.top - (req.font_size_pt * 0.85);
+        let first_baseline_y = if req.baseline_y_pt > 0.0 {
+            req.baseline_y_pt
+        } else {
+            req.bounds_pt.top - (req.font_size_pt * 0.85)
+        };
         let step_y = req.line_height_pt.max(req.font_size_pt * 1.12);
 
         for (line_i, line_text) in wrapped_lines.iter().enumerate() {
@@ -806,6 +852,101 @@ pub fn apply_paragraph_edit_on_doc(
                 )
                 .map_err(|e| PdfError::Pdfium(format!("{e:?}")))?;
             let _ = text_obj.set_fill_color(fill_color);
+        }
+    }
+
+    page.regenerate_content()
+        .map_err(|e| PdfError::Pdfium(format!("{e:?}")))?;
+
+    Ok(())
+}
+
+/// Inserts a new Canva-style text box (Title, Subtitle, or Paragraph) onto the page.
+pub fn add_text_box_on_doc(
+    doc: &mut PdfDocument<'static>,
+    page_index: u32,
+    req: &AddTextBoxRequest,
+) -> Result<(), PdfError> {
+    let idx = u16::try_from(page_index).map_err(|_| PdfError::InvalidPage(page_index))?;
+    let font_token = resolve_font_token(doc, &req.font_name, req.is_bold, req.is_italic);
+    let wrapped_lines = if req.single_line_no_wrap && !req.text.contains('\n') {
+        vec![req.text.trim_end().to_string()]
+    } else {
+        wrap_text_lines(
+            doc,
+            &req.text,
+            font_token,
+            req.font_size_pt,
+            req.max_width_pt,
+        )
+    };
+    let fill_color = parse_hex_color(&req.color_hex);
+    let line_widths: Vec<f32> = wrapped_lines
+        .iter()
+        .map(|l| measure_text_width(doc, l, font_token, req.font_size_pt))
+        .collect();
+    let align = req.align.as_deref().unwrap_or("left");
+
+    let mut page = doc
+        .pages()
+        .get(idx)
+        .map_err(|_| PdfError::InvalidPage(page_index))?;
+
+    let first_baseline_y = req.y_top_pt - (req.font_size_pt * 0.85);
+    let step_y = req
+        .line_height_pt
+        .filter(|&v| v > 2.0)
+        .unwrap_or(req.font_size_pt * 1.25);
+
+    for (line_i, line_text) in wrapped_lines.iter().enumerate() {
+        if line_text.is_empty() {
+            continue;
+        }
+        let lw = line_widths.get(line_i).copied().unwrap_or(0.0);
+        let x = match align {
+            "center" => req.x_pt + ((req.max_width_pt - lw) * 0.5).max(0.0),
+            "right" => req.x_pt + (req.max_width_pt - lw).max(0.0),
+            _ => req.x_pt,
+        };
+        let y = first_baseline_y - (line_i as f32 * step_y);
+        let mut text_obj = page
+            .objects_mut()
+            .create_text_object(
+                PdfPoints::new(x),
+                PdfPoints::new(y),
+                line_text,
+                font_token,
+                PdfPoints::new(req.font_size_pt),
+            )
+            .map_err(|e| PdfError::Pdfium(format!("{e:?}")))?;
+        let _ = text_obj.set_fill_color(fill_color);
+    }
+
+    page.regenerate_content()
+        .map_err(|e| PdfError::Pdfium(format!("{e:?}")))?;
+
+    Ok(())
+}
+
+/// Moves an existing paragraph or text box by `(dx_pt, dy_pt)` in PDF points.
+pub fn move_paragraph_on_doc(
+    doc: &mut PdfDocument<'static>,
+    page_index: u32,
+    req: &MoveParagraphRequest,
+) -> Result<(), PdfError> {
+    let idx = u16::try_from(page_index).map_err(|_| PdfError::InvalidPage(page_index))?;
+    let mut page = doc
+        .pages()
+        .get(idx)
+        .map_err(|_| PdfError::InvalidPage(page_index))?;
+
+    let count = page.objects().len();
+    for &obj_idx in &req.object_indices {
+        let u = obj_idx as usize;
+        if u < count {
+            if let Ok(mut obj) = page.objects().get(u) {
+                let _ = obj.translate(PdfPoints::new(req.dx_pt), PdfPoints::new(req.dy_pt));
+            }
         }
     }
 
@@ -870,19 +1011,12 @@ pub fn apply_redactions_on_page(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::Path;
 
     #[test]
     fn keeps_table_cells_separate_and_merges_true_paragraphs() {
-        let dll = Path::new("bin/pdfium.dll");
-        if !dll.exists() {
-            return;
-        }
-
-        let bindings = Pdfium::bind_to_library(dll).expect("bind pdfium.dll");
-        let pdfium: &'static Pdfium = Box::leak(Box::new(Pdfium::new(bindings)));
-        let mut doc = pdfium.create_new_pdf().expect("create pdf");
-        let font = doc.fonts_mut().helvetica();
+        crate::pdf_engine::run_with_test_pdfium(|pdfium| {
+            let mut doc = pdfium.create_new_pdf().expect("create pdf");
+            let font = doc.fonts_mut().helvetica();
 
         {
             let mut page = doc
@@ -953,23 +1087,30 @@ mod tests {
         assert_eq!(paras[4].text, "Primera linea del parrafo segunda linea continua");
 
         // Test rendering clean background excluding object index of "1"
-        let png_all = render_page_excluding_objects(&mut doc, 0, 600, &[]).unwrap();
-        let png_excl = render_page_excluding_objects(&mut doc, 0, 600, &paras[0].object_indices).unwrap();
-        assert_ne!(png_all, png_excl, "Excluded text object MUST change rendered pixels!");
-        // Also exclude ALL text objects and verify the excluded text is gone from PNG
+        let raw_all = render_page_excluding_objects(&mut doc, 0, 600, &[]).unwrap();
+        let raw_excl = render_page_excluding_objects(&mut doc, 0, 600, &paras[0].object_indices).unwrap();
+        assert_ne!(raw_all, raw_excl, "Excluded text object MUST change rendered pixels!");
         let all_text_indices: Vec<u32> = paras.iter().flat_map(|p| p.object_indices.iter().copied()).collect();
-        let png_no_text = render_page_excluding_objects(&mut doc, 0, 600, &all_text_indices).unwrap();
-        let img_all = image::load_from_memory(&png_all).unwrap().to_rgba8();
-        let img_no_text = image::load_from_memory(&png_no_text).unwrap().to_rgba8();
-        let dark_all = img_all.pixels().filter(|p| p[0] < 128 && p[1] < 128 && p[2] < 128).count();
-        let dark_no_text = img_no_text.pixels().filter(|p| p[0] < 128 && p[1] < 128 && p[2] < 128).count();
-        assert!(dark_no_text < dark_all, "Hiding text objects must remove dark text pixels while keeping grid lines!");
+        let raw_no_text = render_page_excluding_objects(&mut doc, 0, 600, &all_text_indices).unwrap();
+        let count_dark = |frame: &[u8]| -> usize {
+            frame[8..]
+                .chunks_exact(4)
+                .filter(|p| p[0] < 128 && p[1] < 128 && p[2] < 128)
+                .count()
+        };
+        assert!(
+            count_dark(&raw_no_text) < count_dark(&raw_all),
+            "Hiding text objects must remove dark text pixels while keeping grid lines!"
+        );
 
         // Test editing only "_____ / DICIEMBRE / 2026" in Row 1 without touching "1" or Row 2
+        let orig_baseline = paras[1].baseline_y_pt;
         let edit = ParagraphEditRequest {
             object_indices: paras[1].object_indices.clone(),
             new_text: "01 / DICIEMBRE / 2026".to_string(),
             bounds_pt: paras[1].bounds_pt,
+            baseline_y_pt: orig_baseline,
+            single_line_no_wrap: paras[1].in_table_cell,
             max_width_pt: paras[1].max_width_pt,
             font_size_pt: paras[1].font_size_pt,
             line_height_pt: paras[1].line_height_pt,
@@ -977,6 +1118,7 @@ mod tests {
             is_bold: false,
             is_italic: false,
             color_hex: "#000000".to_string(),
+            align: Some("left".to_string()),
         };
         apply_paragraph_edit_on_doc(&mut doc, 0, &edit).unwrap();
 
@@ -984,9 +1126,74 @@ mod tests {
             let page = doc.pages().get(0).unwrap();
             extract_paragraphs_from_page(&page).unwrap()
         };
+        let edited = paras_after
+            .iter()
+            .find(|p| p.text == "01 / DICIEMBRE / 2026")
+            .expect("edited cell must exist");
+        assert!(
+            (edited.baseline_y_pt - orig_baseline).abs() < 0.5,
+            "Baseline must not jump! orig={orig_baseline}, new={}",
+            edited.baseline_y_pt
+        );
         let texts: Vec<&str> = paras_after.iter().map(|p| p.text.as_str()).collect();
         assert!(texts.contains(&"1"));
-        assert!(texts.contains(&"01 / DICIEMBRE / 2026"));
         assert!(texts.contains(&"2"));
+
+        // Test inserting Canva-style Title and moving it + exact style cloning preservation
+        assert_eq!(strip_font_subset_prefix("BCDFEE+ArialNarrow-Bold"), "ArialNarrow-Bold");
+        assert_eq!(strip_font_subset_prefix("Arial"), "Arial");
+
+        add_text_box_on_doc(
+            &mut doc,
+            0,
+            &AddTextBoxRequest {
+                text: "Mi Título Canva".to_string(),
+                x_pt: 150.0,
+                y_top_pt: 500.0,
+                max_width_pt: 300.0,
+                font_size_pt: 22.4,
+                font_name: "Calibri".to_string(),
+                is_bold: true,
+                is_italic: true,
+                color_hex: "#1d4ed8".to_string(),
+                align: Some("center".to_string()),
+                line_height_pt: Some(26.8),
+                single_line_no_wrap: true,
+            },
+        )
+        .unwrap();
+        let paras_with_title = {
+            let page = doc.pages().get(0).unwrap();
+            extract_paragraphs_from_page(&page).unwrap()
+        };
+        let title_para = paras_with_title
+            .iter()
+            .find(|p| p.text.contains("Mi Título Canva"))
+            .expect("title must be extracted");
+        assert!((title_para.font_size_pt - 22.4).abs() < 0.25);
+        assert!(title_para.is_bold);
+        assert!(title_para.is_italic);
+        assert_eq!(title_para.color_hex, "#1d4ed8");
+        let old_x = title_para.bounds_pt.left;
+        move_paragraph_on_doc(
+            &mut doc,
+            0,
+            &MoveParagraphRequest {
+                object_indices: title_para.object_indices.clone(),
+                dx_pt: 40.0,
+                dy_pt: -25.0,
+            },
+        )
+        .unwrap();
+        let paras_moved = {
+            let page = doc.pages().get(0).unwrap();
+            extract_paragraphs_from_page(&page).unwrap()
+        };
+            let moved_title = paras_moved
+                .iter()
+                .find(|p| p.text.contains("Mi Título Canva"))
+                .unwrap();
+            assert!((moved_title.bounds_pt.left - (old_x + 40.0)).abs() < 1.0);
+        });
     }
 }

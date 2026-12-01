@@ -1,6 +1,6 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "Editor PDF Ligero",
+  "productName": "Scarlet PDF",
   "version": "0.1.0",
   "identifier": "com.editorpdf.ligero",
   "build": {
@@ -12,11 +12,12 @@
   "app": {
     "windows": [
       {
-        "title": "Editor PDF Ligero",
+        "title": "Scarlet PDF",
         "width": 1280,
         "height": 820,
         "minWidth": 900,
         "minHeight": 600,
+        "decorations": false,
         "dragDropEnabled": true
       }
     ],

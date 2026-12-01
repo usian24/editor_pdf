@@ -1,153 +1,45 @@
 import "./styles/main.css";
 import { open, save } from "@tauri-apps/plugin-dialog";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
+import { getCurrentWindow } from "@tauri-apps/api/window";
 import {
+  addTextBox,
   closeDocument,
   deletePages,
   extractPages,
   getBookmarks,
   insertBlankPage,
+  insertImage,
+  insertImageFile,
   mergeDocuments,
   openDocument,
+  readImageDataUrl,
+  redoDocument,
   rotatePages,
   saveDocument,
   searchText,
+  undoDocument,
 } from "./ipc/pdfClient";
-import { store, type TabSession } from "./state/appState";
+import { icons } from "./ui/icons";
+import { buildWordShellHtml, getRecentFiles, recordRecentFile } from "./ui/wordShell";
+import { store, type RibbonSection, type RichCopiedText, type TabSession, type ToolMode } from "./state/appState";
+import { applyMarkupToDomSelection, isAnnotationTool, isShapeTool } from "./viewer/AnnotationOverlay";
 import { PdfViewer } from "./viewer/PdfViewer";
+import {
+  ALL_IMAGE_EXTENSIONS,
+  openSignaturePadModal,
+  rasterizeDataUrlToPngBytes,
+} from "./viewer/SignatureModal";
 import { SidebarPanel } from "./panels/Sidebar";
 
 const appRoot = document.querySelector<HTMLDivElement>("#app")!;
 
-appRoot.innerHTML = `
-  <div class="app-shell">
-    <header class="tab-bar" id="tabBar"></header>
-    <nav class="ribbon-bar" id="ribbonBar">
-      <div class="ribbon-groups">
-        <div class="ribbon-group">
-          <div class="ribbon-row">
-            <button class="btn" id="btnSidebar" title="Panel lateral">☰</button>
-            <button class="btn primary" id="btnOpen" title="Abrir PDF (Ctrl+O)">Abrir</button>
-            <button class="btn" id="btnSave" title="Guardar (Ctrl+S)">💾 Guardar</button>
-            <button class="btn" id="btnSaveAs" title="Guardar como (Ctrl+Shift+S)">Guardar como</button>
-          </div>
-          <div class="ribbon-row">
-            <button class="btn" id="btnSelect" title="Seleccionar texto (V)">↖ Seleccionar</button>
-            <button class="btn" id="btnHand" title="Mano (H)">✋ Mano</button>
-            <button class="btn" id="btnEditText" title="Editar texto en línea (E)">✎ Editar texto</button>
-          </div>
-          <div class="ribbon-label">Archivo y Modo</div>
-        </div>
+appRoot.innerHTML = buildWordShellHtml();
 
-        <div class="ribbon-group" id="ribbonFontGroup">
-          <div class="ribbon-row">
-            <select class="ribbon-select" id="fmtFontFamily" title="Fuente" disabled style="width:128px;">
-              <option value="Arial">Arial</option>
-              <option value="Times New Roman">Times New Roman</option>
-              <option value="Calibri">Calibri</option>
-              <option value="Courier New">Courier New</option>
-            </select>
-            <select class="ribbon-select" id="fmtFontSize" title="Tamaño de fuente" disabled style="width:56px;">
-              <option value="8">8</option>
-              <option value="9">9</option>
-              <option value="10">10</option>
-              <option value="11">11</option>
-              <option value="12">12</option>
-              <option value="14">14</option>
-              <option value="16">16</option>
-              <option value="18">18</option>
-              <option value="20">20</option>
-              <option value="22">22</option>
-              <option value="24">24</option>
-              <option value="28">28</option>
-              <option value="36">36</option>
-              <option value="48">48</option>
-            </select>
-            <button class="btn" id="fmtSizeUp" title="Aumentar tamaño" disabled>A▲</button>
-            <button class="btn" id="fmtSizeDown" title="Reducir tamaño" disabled>A▼</button>
-          </div>
-          <div class="ribbon-row">
-            <button class="btn" id="fmtBold" title="Negrita" disabled><b>N</b></button>
-            <button class="btn" id="fmtItalic" title="Cursiva" disabled><i>K</i></button>
-            <input type="color" class="ribbon-color" id="fmtColor" value="#000000" title="Color de texto" disabled />
-            <button class="btn" id="fmtAlignLeft" title="Alinear a la izquierda" disabled>≡</button>
-            <button class="btn" id="fmtAlignCenter" title="Centrar" disabled>≣</button>
-            <button class="btn" id="fmtAlignRight" title="Alinear a la derecha" disabled>⫸</button>
-          </div>
-          <div class="ribbon-label">Fuente y Párrafo</div>
-        </div>
-
-        <div class="ribbon-group">
-          <div class="ribbon-row">
-            <button class="btn" id="btnRotateLeft" title="Rotar -90°">↺ Rotar</button>
-            <button class="btn" id="btnRotateRight" title="Rotar +90°">↻ Rotar</button>
-            <button class="btn" id="btnInsertBlank" title="Insertar página en blanco">+ Página</button>
-            <button class="btn" id="btnDeletePage" title="Eliminar página actual">🗑 Eliminar</button>
-          </div>
-          <div class="ribbon-row">
-            <button class="btn" id="btnExtract" title="Extraer página actual">↗ Extraer</button>
-            <button class="btn" id="btnMerge" title="Unir PDFs">⊕ Unir PDFs</button>
-            <button class="btn" id="btnSearch" title="Buscar texto (Ctrl+F)">🔍 Buscar</button>
-          </div>
-          <div class="ribbon-label">Páginas y Herramientas</div>
-        </div>
-      </div>
-
-      <div class="ribbon-group" style="border-right:none;justify-content:center;">
-        <button class="btn" id="btnTheme" title="Cambiar tema claro/oscuro">🌓 Tema</button>
-      </div>
-    </nav>
-
-    <main class="workspace" id="workspace">
-      <aside class="sidebar" id="sidebar">
-        <div class="sidebar-tabs">
-          <button class="sidebar-tab-btn active" id="tabThumbnails">Miniaturas</button>
-          <button class="sidebar-tab-btn" id="tabBookmarks">Marcadores</button>
-        </div>
-        <div class="sidebar-content" id="sidebarContent"></div>
-      </aside>
-
-      <section style="position:relative; min-width:0; min-height:0; display:flex; flex-direction:column;">
-        <div class="search-bar" id="searchBar" style="display:none;">
-          <input id="searchInput" type="text" placeholder="Buscar en el PDF..." />
-          <span class="search-count" id="searchCount">0 / 0</span>
-          <button class="btn" id="btnSearchPrev" title="Anterior">▲</button>
-          <button class="btn" id="btnSearchNext" title="Siguiente">▼</button>
-          <button class="btn" id="btnSearchClose" title="Cerrar">✕</button>
-        </div>
-        <div class="viewer-container" id="viewerContainer" style="flex:1;"></div>
-        <div class="empty-state" id="emptyState">
-          <h2>Editor PDF Ligero</h2>
-          <p>Arrastra un archivo <strong>.pdf</strong> aquí o haz clic en abrir para comenzar a visualizar, buscar, reordenar, rotar, unir o extraer páginas.</p>
-          <button class="btn primary" id="btnEmptyOpen">Abrir archivo PDF</button>
-        </div>
-      </section>
-    </main>
-
-    <footer class="status-bar">
-      <span id="statusText">Listo</span>
-      <div class="status-controls" id="statusControls" style="display:none;">
-        <span>Página</span>
-        <input class="page-input" id="pageInput" type="number" min="1" value="1" />
-        <span id="pageTotal">/ 1</span>
-        <div class="toolbar-sep"></div>
-        <button class="btn" id="btnZoomOut" title="Alejar (Ctrl+-)">−</button>
-        <span id="zoomLabel">100%</span>
-        <button class="btn" id="btnZoomIn" title="Acercar (Ctrl++)">+</button>
-        <button class="btn" id="btnFitWidth">Ajustar ancho</button>
-        <button class="btn" id="btnFitPage">Ajustar página</button>
-      </div>
-    </footer>
-  </div>
-  <div class="toast" id="toast" style="display:none;"></div>
-`;
-
-const tabBar = document.getElementById("tabBar")!;
 const workspace = document.getElementById("workspace")!;
 const sidebarContent = document.getElementById("sidebarContent")!;
 const viewerContainer = document.getElementById("viewerContainer")!;
 const ribbonFontGroup = document.getElementById("ribbonFontGroup")!;
-const emptyState = document.getElementById("emptyState")!;
 const statusText = document.getElementById("statusText")!;
 const statusControls = document.getElementById("statusControls")!;
 const pageInput = document.getElementById("pageInput") as HTMLInputElement;
@@ -157,6 +49,16 @@ const searchBar = document.getElementById("searchBar")!;
 const searchInput = document.getElementById("searchInput") as HTMLInputElement;
 const searchCount = document.getElementById("searchCount")!;
 const toastEl = document.getElementById("toast")!;
+const backstageView = document.getElementById("backstageView")!;
+const bsBack = document.getElementById("bsBack") as HTMLButtonElement;
+const bsSave = document.getElementById("bsSave") as HTMLButtonElement;
+const bsSaveAs = document.getElementById("bsSaveAs") as HTMLButtonElement;
+const bsCloseDoc = document.getElementById("bsCloseDoc") as HTMLButtonElement;
+const bsRecentList = document.getElementById("bsRecentList")!;
+const btnDocTitle = document.getElementById("btnDocTitle")!;
+const docTitleName = document.getElementById("docTitleName")!;
+const docTitleStatus = document.getElementById("docTitleStatus")!;
+const openDocsMenu = document.getElementById("openDocsMenu")!;
 
 let toastTimer: number | null = null;
 function showToast(msg: string): void {
@@ -202,9 +104,11 @@ async function openPdfPath(path: string): Promise<void> {
       searchMatches: [],
       activeMatchIndex: -1,
     };
+    recordRecentFile(doc.path, doc.fileName);
     store.update((draft) => {
       draft.tabs.push(session);
       draft.activeTabId = doc.docId;
+      draft.backstageOpen = false;
       draft.statusMessage = `${doc.fileName} (${doc.pageCount} páginas)`;
     });
   } catch (err) {
@@ -215,6 +119,7 @@ async function openPdfPath(path: string): Promise<void> {
         try {
           const doc = await openDocument(path, pw);
           const bookmarks = await getBookmarks(doc.docId).catch(() => []);
+          recordRecentFile(doc.path, doc.fileName);
           store.update((draft) => {
             draft.tabs.push({
               doc,
@@ -229,6 +134,7 @@ async function openPdfPath(path: string): Promise<void> {
               activeMatchIndex: -1,
             });
             draft.activeTabId = doc.docId;
+            draft.backstageOpen = false;
             draft.statusMessage = `${doc.fileName} abierto`;
           });
           return;
@@ -299,6 +205,9 @@ async function handleCloseTab(docId: string): Promise<void> {
     if (idx !== -1) draft.tabs.splice(idx, 1);
     if (draft.activeTabId === docId) {
       draft.activeTabId = draft.tabs[Math.max(0, idx - 1)]?.doc.docId ?? null;
+    }
+    if (draft.tabs.length === 0) {
+      draft.backstageOpen = true;
     }
   });
 }
@@ -440,37 +349,123 @@ function stepSearch(delta: number): void {
   viewer.scrollToPage(tab.searchMatches[next].pageIndex);
 }
 
+function renderRecentAndOpenList(state: ReturnType<typeof store.get>): void {
+  bsRecentList.innerHTML = "";
+  const seen = new Set<string>();
+
+  for (const tab of state.tabs) {
+    seen.add(tab.doc.path);
+    const row = document.createElement("div");
+    row.className = "recent-row";
+    row.innerHTML = `
+      <span class="recent-row-name">${icons.open(14)}<span>${tab.doc.fileName}</span></span>
+      <span class="recent-row-path">${tab.dirty ? "Abierto · Sin guardar" : "Abierto"}</span>
+    `;
+    row.addEventListener("click", () => {
+      store.update((d) => {
+        d.activeTabId = tab.doc.docId;
+        d.backstageOpen = false;
+      });
+    });
+    bsRecentList.appendChild(row);
+  }
+
+  for (const rec of getRecentFiles()) {
+    if (seen.has(rec.path)) continue;
+    seen.add(rec.path);
+    const row = document.createElement("div");
+    row.className = "recent-row";
+    row.innerHTML = `
+      <span class="recent-row-name">${icons.open(14)}<span>${rec.fileName}</span></span>
+      <span class="recent-row-path" title="${rec.path}">${rec.path}</span>
+    `;
+    row.addEventListener("click", () => {
+      void openPdfPath(rec.path);
+    });
+    bsRecentList.appendChild(row);
+  }
+
+  if (bsRecentList.children.length === 0) {
+    bsRecentList.innerHTML = `<div style="color:var(--text-secondary);font-size:12.5px;">Aún no has abierto ningún archivo PDF en este equipo.</div>`;
+  }
+}
+
+function renderOpenDocsDropdown(state: ReturnType<typeof store.get>): void {
+  openDocsMenu.innerHTML = "";
+  if (state.tabs.length <= 1) {
+    openDocsMenu.style.display = "none";
+    return;
+  }
+  for (const tab of state.tabs) {
+    const item = document.createElement("div");
+    item.className = `open-doc-item ${tab.doc.docId === state.activeTabId ? "active" : ""}`;
+    const nameSpan = document.createElement("span");
+    nameSpan.textContent = `${tab.doc.fileName}${tab.dirty ? " · Sin guardar" : ""}`;
+    const closeBtn = document.createElement("button");
+    closeBtn.className = "btn icon-only";
+    closeBtn.innerHTML = icons.closeX(12);
+    closeBtn.title = "Cerrar archivo";
+    closeBtn.addEventListener("click", (e) => {
+      e.stopPropagation();
+      void handleCloseTab(tab.doc.docId);
+    });
+    item.append(nameSpan, closeBtn);
+    item.addEventListener("click", () => {
+      openDocsMenu.style.display = "none";
+      store.update((d) => {
+        d.activeTabId = tab.doc.docId;
+        d.backstageOpen = false;
+      });
+    });
+    openDocsMenu.appendChild(item);
+  }
+}
+
 function renderUI(): void {
   const state = store.get();
   const activeTab = store.getActiveTab();
   const hasDoc = activeTab !== null;
 
-  // Tabs
-  tabBar.innerHTML = "";
-  for (const tab of state.tabs) {
-    const el = document.createElement("div");
-    el.className = `tab-item ${tab.doc.docId === state.activeTabId ? "active" : ""}`;
-    el.innerHTML = `
-      <span class="tab-title" title="${tab.doc.path}">${tab.doc.fileName}</span>
-      ${tab.dirty ? '<span class="tab-dirty">●</span>' : ""}
-      <button class="tab-close" title="Cerrar">×</button>
-    `;
-    el.addEventListener("click", (e) => {
-      if ((e.target as HTMLElement).classList.contains("tab-close")) {
-        void handleCloseTab(tab.doc.docId);
-        return;
-      }
-      store.update((d) => {
-        d.activeTabId = tab.doc.docId;
-      });
-    });
-    tabBar.appendChild(el);
+  // Word Top Header (Document Name + Saved Status)
+  if (activeTab) {
+    docTitleName.textContent = activeTab.doc.fileName;
+    docTitleStatus.textContent = activeTab.dirty ? "· Sin guardar" : "· Guardado";
+    docTitleStatus.classList.toggle("unsaved", activeTab.dirty);
+    btnDocTitle.classList.toggle("clickable", state.tabs.length > 1);
+    btnDocTitle.title =
+      state.tabs.length > 1
+        ? `${activeTab.doc.path} (clic para cambiar entre ${state.tabs.length} documentos)`
+        : activeTab.doc.path;
+  } else {
+    docTitleName.textContent = "Scarlet PDF";
+    docTitleStatus.textContent = "· Inicio";
+    docTitleStatus.classList.remove("unsaved");
+    btnDocTitle.classList.remove("clickable");
+  }
+  renderOpenDocsDropdown(state);
+
+  // Ribbon Section Tabs
+  document.querySelectorAll<HTMLElement>(".ribbon-tab-btn").forEach((btn) => {
+    btn.classList.toggle("active", btn.dataset.tab === state.activeRibbon);
+  });
+  document.querySelectorAll<HTMLElement>(".ribbon-section").forEach((sec) => {
+    sec.classList.toggle("active", sec.dataset.section === state.activeRibbon);
+  });
+
+  // Word Backstage Start / Archivo Panel
+  const showBackstage = state.backstageOpen || !hasDoc;
+  backstageView.style.display = showBackstage ? "grid" : "none";
+  bsBack.style.display = hasDoc ? "flex" : "none";
+  bsSave.disabled = !hasDoc;
+  bsSaveAs.disabled = !hasDoc;
+  bsCloseDoc.disabled = !hasDoc;
+  if (showBackstage) {
+    renderRecentAndOpenList(state);
   }
 
   // Toolbar states
   const docBtns = [
     "btnSave",
-    "btnSaveAs",
     "btnRotateLeft",
     "btnRotateRight",
     "btnInsertBlank",
@@ -478,14 +473,64 @@ function renderUI(): void {
     "btnExtract",
     "btnSearch",
     "btnEditText",
+    "btnAddTitle",
+    "btnAddSubtitle",
+    "btnAddParagraph",
+    "btnCopyRich",
+    "btnHighlight",
+    "btnUnderline",
+    "btnStrikeout",
+    "btnInk",
+    "btnStickyNote",
+    "btnShapesInsert",
+    "btnShapesDraw",
+    "annotColor",
+    "annotWidth",
+    "btnSignature",
+    "btnInsertImage",
   ];
   for (const id of docBtns) {
-    (document.getElementById(id) as HTMLButtonElement).disabled = !hasDoc;
+    (
+      document.getElementById(id) as
+        | HTMLButtonElement
+        | HTMLInputElement
+        | HTMLSelectElement
+    ).disabled = !hasDoc;
   }
 
-  document.getElementById("btnSelect")!.classList.toggle("active", state.toolMode === "select");
-  document.getElementById("btnHand")!.classList.toggle("active", state.toolMode === "hand");
-  document.getElementById("btnEditText")!.classList.toggle("active", state.toolMode === "edit-text");
+  (document.getElementById("btnUndo") as HTMLButtonElement).disabled = !activeTab?.doc.canUndo;
+  (document.getElementById("btnRedo") as HTMLButtonElement).disabled = !activeTab?.doc.canRedo;
+  (document.getElementById("btnPasteRich") as HTMLButtonElement).disabled = !hasDoc;
+
+  const toolButtons: Array<[string, ToolMode]> = [
+    ["btnSelect", "select"],
+    ["btnHand", "hand"],
+    ["btnEditText", "edit-text"],
+    ["btnHighlight", "highlight"],
+    ["btnUnderline", "underline"],
+    ["btnStrikeout", "strikeout"],
+    ["btnInk", "ink"],
+    ["btnStickyNote", "sticky-note"],
+  ];
+  for (const [id, mode] of toolButtons) {
+    document.getElementById(id)!.classList.toggle("active", state.toolMode === mode);
+  }
+  const shapeActive = isShapeTool(state.toolMode);
+  document.getElementById("btnShapesInsert")!.classList.toggle("active", shapeActive);
+  document.getElementById("btnShapesDraw")!.classList.toggle("active", shapeActive);
+  document.querySelectorAll<HTMLElement>(".shape-tile").forEach((tile) => {
+    tile.classList.toggle("active", tile.dataset.shape === state.toolMode);
+  });
+
+  const annotColorInput = document.getElementById("annotColor") as HTMLInputElement;
+  const isMarkupMode =
+    state.toolMode === "highlight" ||
+    state.toolMode === "underline" ||
+    state.toolMode === "strikeout";
+  annotColorInput.value = isMarkupMode ? state.highlightColor : state.annotColor;
+  (document.getElementById("annotWidth") as HTMLSelectElement).value = String(
+    state.annotStrokeWidth
+  );
 
   // Sidebar
   workspace.classList.toggle("sidebar-collapsed", !state.sidebarOpen);
@@ -498,7 +543,6 @@ function renderUI(): void {
   sidebar.render(activeTab, state.sidebarTab);
 
   // Viewport
-  emptyState.style.display = hasDoc ? "none" : "block";
   viewerContainer.style.display = hasDoc ? "flex" : "none";
   viewer.render(activeTab, state.toolMode);
 
@@ -525,17 +569,298 @@ function renderUI(): void {
 store.subscribe(renderUI);
 renderUI();
 
+const appWindow = getCurrentWindow();
+
+document.getElementById("btnWinMin")!.addEventListener("click", () => {
+  void appWindow.minimize();
+});
+document.getElementById("btnWinMax")!.addEventListener("click", () => {
+  void appWindow.toggleMaximize();
+});
+document.getElementById("btnWinClose")!.addEventListener("click", () => {
+  const dirtyTabs = store.get().tabs.filter((t) => t.dirty);
+  if (
+    dirtyTabs.length > 0 &&
+    !window.confirm(
+      `Hay ${dirtyTabs.length} documento(s) con cambios sin guardar. ¿Cerrar Scarlet PDF de todos modos?`
+    )
+  ) {
+    return;
+  }
+  void appWindow.close();
+});
+
+const wordHeader = document.querySelector<HTMLElement>(".word-header")!;
+wordHeader.addEventListener("mousedown", (e) => {
+  if (e.button !== 0 || e.detail > 1) return;
+  const btn = (e.target as HTMLElement).closest("button");
+  if (btn && (btn.id !== "btnDocTitle" || store.get().tabs.length > 1)) return;
+  void appWindow.startDragging();
+});
+wordHeader.addEventListener("dblclick", (e) => {
+  const btn = (e.target as HTMLElement).closest("button");
+  if (btn && (btn.id !== "btnDocTitle" || store.get().tabs.length > 1)) return;
+  void appWindow.toggleMaximize();
+});
+
+// Word Header, Ribbon Tabs & Backstage bindings
+document.getElementById("tabFile")!.addEventListener("click", () => {
+  store.update((d) => {
+    d.backstageOpen = d.tabs.length === 0 ? true : !d.backstageOpen;
+  });
+});
+
+document.querySelectorAll<HTMLElement>(".ribbon-tab-btn").forEach((btn) => {
+  btn.addEventListener("click", () => {
+    const sec = (btn.dataset.tab ?? "home") as RibbonSection;
+    store.update((d) => {
+      d.activeRibbon = sec;
+      if (d.tabs.length > 0) d.backstageOpen = false;
+    });
+  });
+});
+
+btnDocTitle.addEventListener("click", (e) => {
+  e.stopPropagation();
+  if (store.get().tabs.length <= 1) return;
+  openDocsMenu.style.display = openDocsMenu.style.display === "none" ? "block" : "none";
+});
+
+window.addEventListener("click", (e) => {
+  if (!openDocsMenu.contains(e.target as Node) && e.target !== btnDocTitle) {
+    openDocsMenu.style.display = "none";
+  }
+});
+
+bsBack.addEventListener("click", () => {
+  store.update((d) => {
+    d.backstageOpen = false;
+  });
+});
+document.getElementById("bsOpen")!.addEventListener("click", () => void handleOpenDialog());
+document.getElementById("bsCardOpen")!.addEventListener("click", () => void handleOpenDialog());
+bsSave.addEventListener("click", () => {
+  void handleSave(false).then(() => {
+    store.update((d) => {
+      d.backstageOpen = false;
+    });
+  });
+});
+bsSaveAs.addEventListener("click", () => {
+  void handleSave(true).then(() => {
+    store.update((d) => {
+      d.backstageOpen = false;
+    });
+  });
+});
+document.getElementById("bsMerge")!.addEventListener("click", () => void handleMergePdfs());
+document.getElementById("bsCardMerge")!.addEventListener("click", () => void handleMergePdfs());
+bsCloseDoc.addEventListener("click", () => {
+  const active = store.getActiveTab();
+  if (active) void handleCloseTab(active.doc.docId);
+});
+
 // Button bindings
-document.getElementById("btnOpen")!.addEventListener("click", () => void handleOpenDialog());
-document.getElementById("btnEmptyOpen")!.addEventListener("click", () => void handleOpenDialog());
 document.getElementById("btnSave")!.addEventListener("click", () => void handleSave(false));
-document.getElementById("btnSaveAs")!.addEventListener("click", () => void handleSave(true));
 document.getElementById("btnRotateLeft")!.addEventListener("click", () => void handleRotate(-90));
 document.getElementById("btnRotateRight")!.addEventListener("click", () => void handleRotate(90));
 document.getElementById("btnInsertBlank")!.addEventListener("click", () => void handleInsertBlank());
 document.getElementById("btnDeletePage")!.addEventListener("click", () => void handleDeleteCurrentPage());
 document.getElementById("btnExtract")!.addEventListener("click", () => void handleExtractCurrentPage());
 document.getElementById("btnMerge")!.addEventListener("click", () => void handleMergePdfs());
+
+async function handleUndo(): Promise<void> {
+  const tab = store.getActiveTab();
+  if (!tab || !tab.doc.canUndo) return;
+  try {
+    const updated = await undoDocument(tab.doc.docId);
+    store.update((draft) => {
+      const t = draft.tabs.find((x) => x.doc.docId === tab.doc.docId);
+      if (t) {
+        t.doc = updated;
+        t.dirty = true;
+      }
+      draft.statusMessage = "Deshecho (Ctrl+Z)";
+    });
+  } catch (err) {
+    showToast(String(err));
+  }
+}
+
+async function handleRedo(): Promise<void> {
+  const tab = store.getActiveTab();
+  if (!tab || !tab.doc.canRedo) return;
+  try {
+    const updated = await redoDocument(tab.doc.docId);
+    store.update((draft) => {
+      const t = draft.tabs.find((x) => x.doc.docId === tab.doc.docId);
+      if (t) {
+        t.doc = updated;
+        t.dirty = true;
+      }
+      draft.statusMessage = "Rehecho (Ctrl+Y)";
+    });
+  } catch (err) {
+    showToast(String(err));
+  }
+}
+
+async function handleAddPreset(kind: "title" | "subtitle" | "paragraph"): Promise<void> {
+  const tab = store.getActiveTab();
+  if (!tab) return;
+  const pageIdx = tab.currentPage;
+  const dim = tab.doc.pages[pageIdx];
+  if (!dim) return;
+
+  const boxW = kind === "paragraph" ? Math.min(360, dim.widthPt * 0.65) : Math.min(300, dim.widthPt * 0.6);
+  const text =
+    kind === "title"
+      ? "Título"
+      : kind === "subtitle"
+      ? "Subtítulo"
+      : "Escribe tu párrafo aquí...";
+  const fontSizePt = kind === "title" ? 24 : kind === "subtitle" ? 16 : 11;
+  const isBold = kind === "title" || kind === "subtitle";
+  const xPt =
+    kind === "paragraph"
+      ? Math.max(48, (dim.widthPt - boxW) * 0.5)
+      : Math.max(48, (dim.widthPt - boxW) * 0.5);
+  const yTopPt =
+    kind === "title"
+      ? dim.heightPt * 0.82
+      : kind === "subtitle"
+      ? dim.heightPt * 0.52
+      : dim.heightPt * 0.48;
+
+  try {
+    const updated = await addTextBox(tab.doc.docId, pageIdx, {
+      text,
+      xPt,
+      yTopPt,
+      maxWidthPt: boxW,
+      fontSizePt,
+      fontName: "Arial",
+      isBold,
+      isItalic: false,
+      colorHex: "#111827",
+      align: kind === "paragraph" ? "left" : "center",
+    });
+    store.update((draft) => {
+      const t = draft.tabs.find((x) => x.doc.docId === tab.doc.docId);
+      if (t) {
+        t.doc = updated;
+        t.dirty = true;
+      }
+      draft.toolMode = "edit-text";
+      draft.statusMessage =
+        "Arrastra los bordes del marco para mover o las esquinas para adaptar el tamaño";
+    });
+    await viewer.openNewestMatchingText(pageIdx, text, true);
+  } catch (err) {
+    showToast(`Error al insertar texto: ${String(err)}`);
+  }
+}
+
+async function handleCopyRichStyle(): Promise<RichCopiedText | null> {
+  const activeSnap = viewer.getActiveRichElement();
+  if (activeSnap) {
+    store.update((d) => {
+      d.copiedStyle = activeSnap;
+      d.statusMessage = `Modelo copiado: ${activeSnap.fontName} ${Number(activeSnap.fontSizePt.toFixed(1))}pt`;
+    });
+    void navigator.clipboard?.writeText(activeSnap.text).catch(() => undefined);
+    return activeSnap;
+  }
+
+  const selSnap = await viewer.getSelectionRichStyle();
+  if (selSnap) {
+    store.update((d) => {
+      d.copiedStyle = selSnap;
+      d.statusMessage = `Modelo copiado: ${selSnap.fontName} ${Number(selSnap.fontSizePt.toFixed(1))}pt`;
+    });
+    void navigator.clipboard?.writeText(selSnap.text).catch(() => undefined);
+    return selSnap;
+  }
+
+  showToast("Selecciona un texto o haz doble clic en un cuadro para copiar su estilo");
+  return null;
+}
+
+async function pasteRichClone(source?: RichCopiedText): Promise<void> {
+  const tab = store.getActiveTab();
+  if (!tab) return;
+  const pageIdx = tab.currentPage;
+  const dim = tab.doc.pages[pageIdx];
+  if (!dim) return;
+
+  // If currently editing another box and user clicks Paste/Apply Style directly with a copied model
+  let model = source ?? store.get().copiedStyle;
+  if (!model && viewer.hasActiveEdit()) {
+    model = viewer.getActiveRichElement();
+  }
+  if (!model) {
+    showToast("Primero copia un título o texto con Ctrl+C o 📋 Copiar estilo");
+    return;
+  }
+
+  if (viewer.hasActiveEdit()) {
+    await viewer.commitActiveEditIfAny();
+  }
+
+  const boxW = Math.min(dim.widthPt - 48, Math.max(80, model.maxWidthPt));
+  const xPt = Math.max(24, (dim.widthPt - boxW) * 0.5);
+  const yTopPt = dim.heightPt * 0.62;
+
+  try {
+    const updated = await addTextBox(tab.doc.docId, pageIdx, {
+      text: model.text,
+      xPt,
+      yTopPt,
+      maxWidthPt: boxW,
+      fontSizePt: model.fontSizePt,
+      fontName: model.fontName,
+      isBold: model.isBold,
+      isItalic: model.isItalic,
+      colorHex: model.colorHex,
+      align: model.align,
+      lineHeightPt: model.lineHeightPt,
+      singleLineNoWrap: model.singleLineNoWrap,
+    });
+    store.update((draft) => {
+      const t = draft.tabs.find((x) => x.doc.docId === tab.doc.docId);
+      if (t) {
+        t.doc = updated;
+        t.dirty = true;
+      }
+      draft.toolMode = "edit-text";
+      draft.statusMessage = `Copia idéntica pegada (${model.fontName} ${Number(model.fontSizePt.toFixed(1))}pt) — arrastra el borde para ubicarla`;
+    });
+    await viewer.openNewestMatchingText(pageIdx, model.text, false);
+  } catch (err) {
+    showToast(`Error al pegar copia: ${String(err)}`);
+  }
+}
+
+document.getElementById("btnUndo")!.addEventListener("click", () => void handleUndo());
+document.getElementById("btnRedo")!.addEventListener("click", () => void handleRedo());
+document.getElementById("btnAddTitle")!.addEventListener("click", () => void handleAddPreset("title"));
+document.getElementById("btnAddSubtitle")!.addEventListener("click", () => void handleAddPreset("subtitle"));
+document.getElementById("btnAddParagraph")!.addEventListener("click", () => void handleAddPreset("paragraph"));
+const btnCopyRich = document.getElementById("btnCopyRich")!;
+const btnPasteRich = document.getElementById("btnPasteRich")!;
+btnCopyRich.addEventListener("mousedown", (e) => e.preventDefault());
+btnPasteRich.addEventListener("mousedown", (e) => e.preventDefault());
+btnCopyRich.addEventListener("click", () => void handleCopyRichStyle());
+btnPasteRich.addEventListener("click", () => {
+  const active = viewer.getActiveRichElement();
+  const copied = store.get().copiedStyle;
+  if (active && copied && copied.text !== active.text) {
+    viewer.applyRichStyleToActiveEdit(copied);
+    showToast("Estilo exacto aplicado al texto actual");
+    return;
+  }
+  void pasteRichClone(copied ?? active ?? undefined);
+});
 
 document.getElementById("btnSidebar")!.addEventListener("click", () => {
   store.update((d) => {
@@ -574,11 +899,231 @@ document.getElementById("btnEditText")!.addEventListener("click", () => {
   });
 });
 
-document.getElementById("btnTheme")!.addEventListener("click", () => {
+function toggleDrawingTool(mode: ToolMode, label: string): void {
   store.update((d) => {
-    d.theme = d.theme === "dark" ? "light" : "dark";
+    if (d.toolMode === mode) {
+      d.toolMode = "select";
+      d.statusMessage = "Modo selección";
+    } else {
+      d.toolMode = mode;
+      d.statusMessage = `${label} (Esc para salir)`;
+    }
+  });
+}
+
+async function handleMarkupClick(
+  kind: "highlight" | "underline" | "strikeout",
+  label: string
+): Promise<void> {
+  try {
+    const res = await applyMarkupToDomSelection(kind, store.get().highlightColor);
+    if (res) {
+      store.update((draft) => {
+        const t = draft.tabs.find((x) => x.doc.docId === res.updated.docId);
+        if (t) {
+          t.doc = res.updated;
+          t.dirty = true;
+        }
+        draft.statusMessage = `${label} aplicado`;
+      });
+      return;
+    }
+  } catch (err) {
+    showToast(`Error al marcar texto: ${String(err)}`);
+    return;
+  }
+  toggleDrawingTool(kind, `Arrastra sobre la página para ${label.toLowerCase()}`);
+}
+
+document.getElementById("btnHighlight")!.addEventListener("click", () => {
+  void handleMarkupClick("highlight", "Resaltado");
+});
+document.getElementById("btnUnderline")!.addEventListener("click", () => {
+  void handleMarkupClick("underline", "Subrayado");
+});
+document.getElementById("btnStrikeout")!.addEventListener("click", () => {
+  void handleMarkupClick("strikeout", "Tachado");
+});
+document.getElementById("btnInk")!.addEventListener("click", () => {
+  toggleDrawingTool("ink", "Dibuja libremente sobre la página");
+});
+document.getElementById("btnStickyNote")!.addEventListener("click", () => {
+  toggleDrawingTool("sticky-note", "Haz clic en la página para colocar una nota");
+});
+const shapesPopover = document.getElementById("shapesGalleryPopover")!;
+
+function openShapesGallery(anchorBtn: HTMLElement): void {
+  const isOpen = shapesPopover.style.display === "block";
+  if (isOpen) {
+    shapesPopover.style.display = "none";
+    return;
+  }
+  const rect = anchorBtn.getBoundingClientRect();
+  shapesPopover.style.left = `${Math.max(8, Math.min(window.innerWidth - 260, rect.left))}px`;
+  shapesPopover.style.top = `${rect.bottom + 4}px`;
+  shapesPopover.style.display = "block";
+}
+
+document.getElementById("btnShapesInsert")!.addEventListener("click", (e) => {
+  e.stopPropagation();
+  openShapesGallery(e.currentTarget as HTMLElement);
+});
+
+document.getElementById("btnShapesDraw")!.addEventListener("click", (e) => {
+  e.stopPropagation();
+  openShapesGallery(e.currentTarget as HTMLElement);
+});
+
+document.querySelectorAll<HTMLElement>(".shape-tile").forEach((tile) => {
+  tile.addEventListener("click", () => {
+    const shape = tile.dataset.shape as ToolMode;
+    shapesPopover.style.display = "none";
+    toggleDrawingTool(shape, "Haz clic o arrastra en la página para colocar la figura");
   });
 });
+
+window.addEventListener("click", (e) => {
+  if (!shapesPopover.contains(e.target as Node)) {
+    shapesPopover.style.display = "none";
+  }
+});
+
+document.getElementById("annotColor")!.addEventListener("input", (e) => {
+  const val = (e.target as HTMLInputElement).value;
+  store.update((d) => {
+    if (
+      d.toolMode === "highlight" ||
+      d.toolMode === "underline" ||
+      d.toolMode === "strikeout"
+    ) {
+      d.highlightColor = val;
+    } else {
+      d.annotColor = val;
+    }
+  });
+});
+
+document.getElementById("annotWidth")!.addEventListener("change", (e) => {
+  const w = Number((e.target as HTMLSelectElement).value) || 2;
+  store.update((d) => {
+    d.annotStrokeWidth = w;
+  });
+});
+
+async function insertImageFileWithFallback(
+  docId: string,
+  pageIdx: number,
+  filePath: string,
+  removeWhiteBg: boolean,
+  widthPt?: number,
+  xPt?: number,
+  yBottomPt?: number
+): Promise<void> {
+  let updated;
+  try {
+    updated = await insertImageFile(docId, pageIdx, {
+      path: filePath,
+      xPt,
+      yBottomPt,
+      widthPt,
+      removeWhiteBg,
+    });
+  } catch {
+    const dataUrl = await readImageDataUrl(filePath);
+    const pngBytes = await rasterizeDataUrlToPngBytes(dataUrl);
+    updated = await insertImage(docId, pageIdx, {
+      xPt: xPt ?? -1,
+      yBottomPt: yBottomPt ?? -1,
+      widthPt: widthPt ?? -1,
+      heightPt: null,
+      imageBytes: pngBytes,
+      removeWhiteBg,
+    });
+  }
+  store.update((draft) => {
+    const t = draft.tabs.find((x) => x.doc.docId === docId);
+    if (t) {
+      t.doc = updated;
+      t.dirty = true;
+    }
+    draft.statusMessage = "Imagen insertada en la página (Ctrl+Z para deshacer)";
+  });
+}
+
+async function handleDirectInsertImage(): Promise<void> {
+  const tab = store.getActiveTab();
+  if (!tab) return;
+  const pageIdx = tab.currentPage;
+  const picked = await open({
+    multiple: false,
+    title: "Seleccionar imagen para insertar",
+    filters: [
+      { name: "Todas las imágenes", extensions: ALL_IMAGE_EXTENSIONS },
+      { name: "Todos los archivos", extensions: ["*"] },
+    ],
+  });
+  if (!picked || Array.isArray(picked)) return;
+  try {
+    await insertImageFileWithFallback(tab.doc.docId, pageIdx, picked, false);
+    showToast("Imagen insertada en la página");
+  } catch (err) {
+    showToast(`No se pudo insertar la imagen: ${String(err)}`);
+  }
+}
+
+function handleOpenSignatureModal(): void {
+  const tab = store.getActiveTab();
+  if (!tab) return;
+  const pageIdx = tab.currentPage;
+  const dim = tab.doc.pages[pageIdx];
+  if (!dim) return;
+
+  openSignaturePadModal(async ({ imageBytes, filePath, removeWhiteBg }) => {
+    const sigWidth = Math.min(165, dim.widthPt * 0.35);
+    const xPt = Math.max(24, (dim.widthPt - sigWidth) / 2);
+    const yBottomPt = dim.heightPt * 0.2;
+    try {
+      if (filePath) {
+        await insertImageFileWithFallback(
+          tab.doc.docId,
+          pageIdx,
+          filePath,
+          removeWhiteBg,
+          sigWidth,
+          xPt,
+          yBottomPt
+        );
+      } else if (imageBytes) {
+        const updated = await insertImage(tab.doc.docId, pageIdx, {
+          xPt,
+          yBottomPt,
+          widthPt: sigWidth,
+          heightPt: null,
+          imageBytes,
+          removeWhiteBg,
+        });
+        store.update((draft) => {
+          const t = draft.tabs.find((x) => x.doc.docId === tab.doc.docId);
+          if (t) {
+            t.doc = updated;
+            t.dirty = true;
+          }
+          draft.statusMessage = "Firma insertada en la página (Ctrl+Z para deshacer)";
+        });
+      }
+      showToast("Firma insertada correctamente");
+    } catch (err) {
+      showToast(`Error al insertar firma: ${String(err)}`);
+    }
+  });
+}
+
+document
+  .getElementById("btnSignature")!
+  .addEventListener("click", () => handleOpenSignatureModal());
+document
+  .getElementById("btnInsertImage")!
+  .addEventListener("click", () => void handleDirectInsertImage());
 
 document.getElementById("btnSearch")!.addEventListener("click", () => {
   store.update((d) => {
@@ -674,6 +1219,50 @@ window.addEventListener("keydown", (e) => {
     });
     searchInput.focus();
     searchInput.select();
+  } else if (ctrl && e.shiftKey && (e.key.toLowerCase() === "z" || e.code === "KeyZ")) {
+    if (!viewer.hasActiveEdit()) {
+      e.preventDefault();
+      void handleRedo();
+    }
+  } else if (ctrl && (e.key.toLowerCase() === "z" || e.code === "KeyZ")) {
+    if (!viewer.hasActiveEdit()) {
+      e.preventDefault();
+      void handleUndo();
+    }
+  } else if (ctrl && (e.key.toLowerCase() === "y" || e.code === "KeyY")) {
+    if (!viewer.hasActiveEdit()) {
+      e.preventDefault();
+      void handleRedo();
+    }
+  } else if (ctrl && e.key.toLowerCase() === "d") {
+    if (store.getActiveTab()) {
+      e.preventDefault();
+      const snap = viewer.getActiveRichElement();
+      if (snap) {
+        store.update((d) => {
+          d.copiedStyle = snap;
+        });
+        void pasteRichClone(snap);
+      } else if (store.get().copiedStyle) {
+        void pasteRichClone(store.get().copiedStyle!);
+      }
+    }
+  } else if (ctrl && e.key.toLowerCase() === "v") {
+    const tag = document.activeElement?.tagName;
+    if (!viewer.hasActiveEdit() && tag !== "INPUT" && tag !== "TEXTAREA" && store.getActiveTab()) {
+      const copied = store.get().copiedStyle;
+      if (copied) {
+        e.preventDefault();
+        void (async () => {
+          const clipText = await navigator.clipboard?.readText().catch(() => "") ?? "";
+          if (!clipText || clipText.trim() === copied.text.trim()) {
+            await pasteRichClone(copied);
+          } else {
+            await pasteRichClone({ ...copied, text: clipText, singleLineNoWrap: !clipText.includes("\n") });
+          }
+        })();
+      }
+    }
   } else if (ctrl && e.key.toLowerCase() === "w") {
     e.preventDefault();
     const active = store.getActiveTab();
@@ -687,6 +1276,19 @@ window.addEventListener("keydown", (e) => {
   } else if (ctrl && e.key === "0") {
     e.preventDefault();
     document.getElementById("btnFitPage")!.click();
+  } else if (e.key === "Escape") {
+    shapesPopover.style.display = "none";
+    openDocsMenu.style.display = "none";
+    if (store.get().backstageOpen && store.getActiveTab()) {
+      store.update((d) => {
+        d.backstageOpen = false;
+      });
+    } else if (isAnnotationTool(store.get().toolMode)) {
+      store.update((d) => {
+        d.toolMode = "select";
+        d.statusMessage = "Modo selección";
+      });
+    }
   } else if (!ctrl && document.activeElement?.tagName !== "INPUT" && document.activeElement?.tagName !== "TEXTAREA") {
     if (e.key.toLowerCase() === "v") {
       store.update((d) => {
@@ -702,6 +1304,19 @@ window.addEventListener("keydown", (e) => {
       });
     }
   }
+});
+
+// Rich copy capture from PDF text selection (Select mode Ctrl+C)
+window.addEventListener("copy", () => {
+  if (viewer.hasActiveEdit()) return;
+  void viewer.getSelectionRichStyle().then((snap) => {
+    if (snap) {
+      store.update((d) => {
+        d.copiedStyle = snap;
+        d.statusMessage = `Copiado con estilo exacto (${snap.fontName} ${Number(snap.fontSizePt.toFixed(1))}pt)`;
+      });
+    }
+  });
 });
 
 // Drag & drop PDF files onto window

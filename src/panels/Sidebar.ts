@@ -10,6 +10,7 @@ export class SidebarPanel {
   private observer: IntersectionObserver | null = null;
   private thumbUrls = new Map<number, string>();
   private lastKey = "";
+  private lastRev = 0;
   private onJumpToPage: (pageIndex: number) => void;
   private onDocUpdated: (tab: TabSession) => void;
 
@@ -30,14 +31,25 @@ export class SidebarPanel {
       return;
     }
 
-    const key = `${tab.doc.docId}:${tab.doc.revision}:${activeTab}`;
+    const key = `${tab.doc.docId}:${tab.doc.pageCount}:${activeTab}`;
     if (this.lastKey !== key) {
       this.clear();
       this.lastKey = key;
+      this.lastRev = tab.doc.revision;
       if (activeTab === "thumbnails") {
         this.buildThumbnails(tab);
       } else {
         this.buildBookmarks(tab.bookmarks);
+      }
+    } else if (this.lastRev !== tab.doc.revision) {
+      this.lastRev = tab.doc.revision;
+      if (activeTab === "thumbnails") {
+        const card = this.contentEl.querySelector<HTMLElement>(
+          `.thumb-card[data-page-index="${tab.currentPage}"]`
+        );
+        if (card) {
+          void this.loadThumb(tab.doc.docId, tab.currentPage, card);
+        }
       }
     }
 
@@ -156,6 +168,8 @@ export class SidebarPanel {
   ): Promise<void> {
     try {
       const blob = await renderThumbnailPng(docId, pageIndex, 180);
+      const prev = this.thumbUrls.get(pageIndex);
+      if (prev) URL.revokeObjectURL(prev);
       const url = URL.createObjectURL(blob);
       this.thumbUrls.set(pageIndex, url);
       const img = card.querySelector("img");

@@ -44,3 +44,19 @@ pub async fn search_text(
 ) -> Result<Vec<SearchMatch>, PdfError> {
     engine.search_text(doc_id, query, case_sensitive).await
 }
+
+#[tauri::command]
+pub async fn undo_document(
+    engine: State<'_, PdfEngineHandle>,
+    doc_id: String,
+) -> Result<DocumentInfo, PdfError> {
+    engine.undo_document(doc_id).await
+}
+
+#[tauri::command]
+pub async fn redo_document(
+    engine: State<'_, PdfEngineHandle>,
+    doc_id: String,
+) -> Result<DocumentInfo, PdfError> {
+    engine.redo_document(doc_id).await
+}

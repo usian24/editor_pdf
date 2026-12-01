@@ -16,13 +16,13 @@ Construir un editor de PDF completo es mucho más manejable si se entrega valor 
 - [ ] Insertar imágenes como páginas.
 - [x] Unir múltiples PDFs (*Merge*) y extraer páginas.
 - [x] Guardado atómico (`Ctrl+S` / `Ctrl+Shift+S`).
-- [ ] Historial `Undo / Redo` completo.
+- [x] Historial `Undo / Redo` completo.
 
 ## Fase 3: Anotaciones, Dibujo y Firmas Visuales
-- [ ] Capa Overlay SVG/Canvas sincronizada con el zoom de cada página.
-- [ ] Resaltador, subrayado y tachado sobre selección de texto.
-- [ ] Dibujo libre (*Ink*), formas (rectángulo, flecha, elipse) y cuadros de texto (*FreeText*).
-- [ ] Notas adhesivas e inserción de imágenes/firmas PNG.
+- [x] Capa Overlay SVG/Canvas sincronizada con el zoom de cada página.
+- [x] Resaltador, subrayado y tachado sobre selección de texto.
+- [x] Dibujo libre (*Ink*), formas (rectángulo, flecha, elipse) y cuadros de texto (*FreeText*).
+- [x] Notas adhesivas e inserción de imágenes/firmas PNG.
 
 ## Fase 4: Formularios y Exportación
 - [ ] Detección y rellenado interactivo de AcroForms (texto, checkbox, radio, select).

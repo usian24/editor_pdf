@@ -1,5 +1,6 @@
 use crate::pdf_engine::{
-    DocumentInfo, EditableParagraph, ParagraphEditRequest, PdfEngineHandle, PdfError, RectPt,
+    AddTextBoxRequest, DocumentInfo, EditableParagraph, MoveParagraphRequest, ParagraphEditRequest,
+    PdfEngineHandle, PdfError, RectPt,
 };
 use tauri::State;
 
@@ -20,6 +21,26 @@ pub async fn apply_paragraph_edit(
     edit: ParagraphEditRequest,
 ) -> Result<DocumentInfo, PdfError> {
     engine.apply_paragraph_edit(doc_id, page_index, edit).await
+}
+
+#[tauri::command]
+pub async fn add_text_box(
+    engine: State<'_, PdfEngineHandle>,
+    doc_id: String,
+    page_index: u32,
+    req: AddTextBoxRequest,
+) -> Result<DocumentInfo, PdfError> {
+    engine.add_text_box(doc_id, page_index, req).await
+}
+
+#[tauri::command]
+pub async fn move_paragraph(
+    engine: State<'_, PdfEngineHandle>,
+    doc_id: String,
+    page_index: u32,
+    req: MoveParagraphRequest,
+) -> Result<DocumentInfo, PdfError> {
+    engine.move_paragraph(doc_id, page_index, req).await
 }
 
 #[tauri::command]

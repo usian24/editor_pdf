@@ -4,10 +4,26 @@ import type {
   SearchMatch,
 } from "../ipc/pdfClient";
 
-export type ToolMode = "select" | "hand" | "edit-text";
+export type ToolMode =
+  | "select"
+  | "hand"
+  | "edit-text"
+  | "highlight"
+  | "underline"
+  | "strikeout"
+  | "ink"
+  | "rect"
+  | "ellipse"
+  | "line"
+  | "arrow"
+  | "triangle"
+  | "diamond"
+  | "star"
+  | "sticky-note";
 export type FitMode = "custom" | "fit-width" | "fit-page";
 export type SidebarTab = "thumbnails" | "bookmarks";
-export type ThemeMode = "dark" | "light";
+export type ThemeMode = "light" | "dark";
+export type RibbonSection = "home" | "insert" | "draw" | "pages";
 
 export interface TabSession {
   doc: DocumentInfo;
@@ -22,10 +38,30 @@ export interface TabSession {
   activeMatchIndex: number;
 }
 
+export interface RichCopiedText {
+  text: string;
+  fontName: string;
+  fontSizePt: number;
+  lineHeightPt: number;
+  isBold: boolean;
+  isItalic: boolean;
+  colorHex: string;
+  align: "left" | "center" | "right";
+  maxWidthPt: number;
+  singleLineNoWrap: boolean;
+}
+
 export interface AppState {
   tabs: TabSession[];
   activeTabId: string | null;
+  activeRibbon: RibbonSection;
+  backstageOpen: boolean;
   toolMode: ToolMode;
+  annotColor: string;
+  highlightColor: string;
+  annotFillColor: string;
+  annotStrokeWidth: number;
+  copiedStyle: RichCopiedText | null;
   sidebarOpen: boolean;
   sidebarTab: SidebarTab;
   searchOpen: boolean;
@@ -39,11 +75,18 @@ class Store {
   private state: AppState = {
     tabs: [],
     activeTabId: null,
+    activeRibbon: "home",
+    backstageOpen: true,
     toolMode: "select",
+    annotColor: "#c81e32",
+    highlightColor: "#facc15",
+    annotFillColor: "none",
+    annotStrokeWidth: 2,
+    copiedStyle: null,
     sidebarOpen: true,
     sidebarTab: "thumbnails",
     searchOpen: false,
-    theme: "dark",
+    theme: "light",
     statusMessage: "Listo",
   };
 

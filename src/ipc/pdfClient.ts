@@ -16,6 +16,8 @@ export interface DocumentInfo {
   pageCount: number;
   pages: PageDimension[];
   revision: number;
+  canUndo: boolean;
+  canRedo: boolean;
 }
 
 export interface BookmarkNode {
@@ -85,32 +87,46 @@ export async function searchText(
   });
 }
 
-export async function renderPagePng(
+export interface RawRgbaFrame {
+  width: number;
+  height: number;
+  rgba: Uint8ClampedArray;
+}
+
+function decodeRawRgbaFrame(buffer: ArrayBuffer): RawRgbaFrame {
+  const view = new DataView(buffer);
+  const width = view.getUint32(0, true);
+  const height = view.getUint32(4, true);
+  const rgba = new Uint8ClampedArray(buffer, 8, width * height * 4);
+  return { width, height, rgba };
+}
+
+export async function renderPageFrame(
   docId: string,
   pageIndex: number,
   widthPx: number
-): Promise<Blob> {
+): Promise<RawRgbaFrame> {
   const buffer = await invoke<ArrayBuffer>("render_page", {
     docId,
     pageIndex,
     widthPx: Math.round(widthPx),
   });
-  return new Blob([buffer], { type: "image/png" });
+  return decodeRawRgbaFrame(buffer);
 }
 
-export async function renderPageExcludingPng(
+export async function renderPageExcludingFrame(
   docId: string,
   pageIndex: number,
   widthPx: number,
   hiddenObjectIndices: number[]
-): Promise<Blob> {
+): Promise<RawRgbaFrame> {
   const buffer = await invoke<ArrayBuffer>("render_page_excluding", {
     docId,
     pageIndex,
     widthPx: Math.round(widthPx),
     hiddenObjectIndices,
   });
-  return new Blob([buffer], { type: "image/png" });
+  return decodeRawRgbaFrame(buffer);
 }
 
 export async function renderThumbnailPng(
@@ -205,6 +221,9 @@ export interface EditableParagraph {
   text: string;
   boundsPt: RectPt;
   normBounds: NormalizedRect;
+  lineNormRects: NormalizedRect[];
+  baselineYPt: number;
+  inTableCell: boolean;
   maxWidthPt: number;
   fontSizePt: number;
   lineHeightPt: number;
@@ -218,6 +237,8 @@ export interface ParagraphEditRequest {
   objectIndices: number[];
   newText: string;
   boundsPt: RectPt;
+  baselineYPt: number;
+  singleLineNoWrap: boolean;
   maxWidthPt: number;
   fontSizePt: number;
   lineHeightPt: number;
@@ -226,6 +247,277 @@ export interface ParagraphEditRequest {
   isItalic: boolean;
   colorHex: string;
   align?: "left" | "center" | "right";
+}
+
+export interface AddTextBoxRequest {
+  text: string;
+  xPt: number;
+  yTopPt: number;
+  maxWidthPt: number;
+  fontSizePt: number;
+  fontName: string;
+  isBold: boolean;
+  isItalic: boolean;
+  colorHex: string;
+  align?: "left" | "center" | "right";
+  lineHeightPt?: number;
+  singleLineNoWrap?: boolean;
+}
+
+export interface MoveParagraphRequest {
+  objectIndices: number[];
+  dxPt: number;
+  dyPt: number;
+}
+
+export async function addTextBox(
+  docId: string,
+  pageIndex: number,
+  req: AddTextBoxRequest
+): Promise<DocumentInfo> {
+  return invoke<DocumentInfo>("add_text_box", { docId, pageIndex, req });
+}
+
+export async function moveParagraph(
+  docId: string,
+  pageIndex: number,
+  req: MoveParagraphRequest
+): Promise<DocumentInfo> {
+  return invoke<DocumentInfo>("move_paragraph", { docId, pageIndex, req });
+}
+
+export async function undoDocument(docId: string): Promise<DocumentInfo> {
+  return invoke<DocumentInfo>("undo_document", { docId });
+}
+
+export async function redoDocument(docId: string): Promise<DocumentInfo> {
+  return invoke<DocumentInfo>("redo_document", { docId });
+}
+
+export interface PointPt {
+  x: number;
+  y: number;
+}
+
+export interface AnnotationDto {
+  index: number;
+  kind: string;
+  normBounds: NormalizedRect;
+  boundsPt: RectPt;
+  contents: string;
+  colorHex: string;
+}
+
+export interface MarkupAnnotationRequest {
+  kind: "highlight" | "underline" | "strikeout";
+  rectsPt: RectPt[];
+  colorHex: string;
+}
+
+export interface InkStrokeRequest {
+  pointsPt: PointPt[];
+  colorHex: string;
+  strokeWidthPt: number;
+  opacity: number;
+}
+
+export type ShapeKind =
+  | "rect"
+  | "ellipse"
+  | "line"
+  | "arrow"
+  | "triangle"
+  | "diamond"
+  | "star";
+
+export interface ShapeRequest {
+  shape: ShapeKind;
+  startPt: PointPt;
+  endPt: PointPt;
+  strokeColor: string;
+  fillColor: string | null;
+  strokeWidthPt: number;
+  opacity: number;
+}
+
+export interface StickyNoteRequest {
+  xPt: number;
+  yPt: number;
+  contents: string;
+  colorHex: string;
+}
+
+export interface InsertImageRequest {
+  xPt: number;
+  yBottomPt: number;
+  widthPt: number;
+  heightPt: number | null;
+  imageBytes: number[];
+  removeWhiteBg: boolean;
+}
+
+export async function listAnnotations(
+  docId: string,
+  pageIndex: number
+): Promise<AnnotationDto[]> {
+  return invoke<AnnotationDto[]>("list_annotations", { docId, pageIndex });
+}
+
+export async function addMarkupAnnotation(
+  docId: string,
+  pageIndex: number,
+  req: MarkupAnnotationRequest
+): Promise<DocumentInfo> {
+  return invoke<DocumentInfo>("add_markup_annotation", { docId, pageIndex, req });
+}
+
+export async function addInkStroke(
+  docId: string,
+  pageIndex: number,
+  req: InkStrokeRequest
+): Promise<DocumentInfo> {
+  return invoke<DocumentInfo>("add_ink_stroke", { docId, pageIndex, req });
+}
+
+export async function addShape(
+  docId: string,
+  pageIndex: number,
+  req: ShapeRequest
+): Promise<DocumentInfo> {
+  return invoke<DocumentInfo>("add_shape", { docId, pageIndex, req });
+}
+
+export async function addStickyNote(
+  docId: string,
+  pageIndex: number,
+  req: StickyNoteRequest
+): Promise<DocumentInfo> {
+  return invoke<DocumentInfo>("add_sticky_note", { docId, pageIndex, req });
+}
+
+export async function updateStickyNote(
+  docId: string,
+  pageIndex: number,
+  annotIndex: number,
+  contents: string
+): Promise<DocumentInfo> {
+  return invoke<DocumentInfo>("update_sticky_note", {
+    docId,
+    pageIndex,
+    annotIndex,
+    contents,
+  });
+}
+
+export async function deleteAnnotation(
+  docId: string,
+  pageIndex: number,
+  annotIndex: number
+): Promise<DocumentInfo> {
+  return invoke<DocumentInfo>("delete_annotation", {
+    docId,
+    pageIndex,
+    annotIndex,
+  });
+}
+
+export interface InsertImageFileRequest {
+  path: string;
+  xPt?: number;
+  yBottomPt?: number;
+  widthPt?: number;
+  removeWhiteBg: boolean;
+}
+
+export async function insertImage(
+  docId: string,
+  pageIndex: number,
+  req: InsertImageRequest
+): Promise<DocumentInfo> {
+  return invoke<DocumentInfo>("insert_image", { docId, pageIndex, req });
+}
+
+export async function insertImageFile(
+  docId: string,
+  pageIndex: number,
+  req: InsertImageFileRequest
+): Promise<DocumentInfo> {
+  return invoke<DocumentInfo>("insert_image_file", { docId, pageIndex, req });
+}
+
+export async function readImageDataUrl(path: string): Promise<string> {
+  return invoke<string>("read_image_data_url", { path });
+}
+
+export interface PageImageDto {
+  objectIndex: number;
+  normBounds: NormalizedRect;
+  boundsPt: RectPt;
+}
+
+export interface UpdateImageTransformRequest {
+  objectIndex: number;
+  xPt: number;
+  yBottomPt: number;
+  widthPt: number;
+  heightPt: number;
+}
+
+export async function listPageImages(
+  docId: string,
+  pageIndex: number
+): Promise<PageImageDto[]> {
+  return invoke<PageImageDto[]>("list_page_images", { docId, pageIndex });
+}
+
+export async function updateImageTransform(
+  docId: string,
+  pageIndex: number,
+  req: UpdateImageTransformRequest
+): Promise<DocumentInfo> {
+  return invoke<DocumentInfo>("update_image_transform", {
+    docId,
+    pageIndex,
+    req,
+  });
+}
+
+export async function deletePageObject(
+  docId: string,
+  pageIndex: number,
+  objectIndex: number
+): Promise<DocumentInfo> {
+  return invoke<DocumentInfo>("delete_page_object", {
+    docId,
+    pageIndex,
+    objectIndex,
+  });
+}
+
+export async function setImageZOrder(
+  docId: string,
+  pageIndex: number,
+  objectIndex: number,
+  toFront: boolean
+): Promise<DocumentInfo> {
+  return invoke<DocumentInfo>("set_image_z_order", {
+    docId,
+    pageIndex,
+    objectIndex,
+    toFront,
+  });
+}
+
+export async function removeImageWhiteBg(
+  docId: string,
+  pageIndex: number,
+  objectIndex: number
+): Promise<DocumentInfo> {
+  return invoke<DocumentInfo>("remove_image_white_bg", {
+    docId,
+    pageIndex,
+    objectIndex,
+  });
 }
 
 export async function extractEditableParagraphs(
