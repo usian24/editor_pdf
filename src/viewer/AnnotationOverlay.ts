@@ -451,11 +451,23 @@ export async function refreshAnnotationPins(
 
 export async function applyMarkupToDomSelection(
   kind: "highlight" | "underline" | "strikeout",
-  colorHex: string
+  colorHex: string,
+  customSelection?: { pageIndex: number; rectsPt: RectPt[] } | null
 ): Promise<{ updated: DocumentInfo; pageIndex: number } | null> {
-  const sel = window.getSelection();
   const tab = store.getActiveTab();
-  if (!sel || sel.isCollapsed || sel.rangeCount === 0 || !tab) return null;
+  if (!tab) return null;
+
+  if (customSelection && customSelection.rectsPt.length > 0) {
+    const updated = await addMarkupAnnotation(tab.doc.docId, customSelection.pageIndex, {
+      kind,
+      rectsPt: customSelection.rectsPt,
+      colorHex,
+    });
+    return { updated, pageIndex: customSelection.pageIndex };
+  }
+
+  const sel = window.getSelection();
+  if (!sel || sel.isCollapsed || sel.rangeCount === 0) return null;
 
   const range = sel.getRangeAt(0);
   const startNode =

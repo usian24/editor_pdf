@@ -242,12 +242,77 @@ fn is_bold_weight(weight: Result<PdfFontWeight, PdfiumError>) -> bool {
     )
 }
 
-fn starts_with_bullet(text: &str) -> bool {
+fn starts_with_item_prefix(text: &str) -> bool {
     let trimmed = text.trim_start();
-    trimmed.starts_with("• ")
+    if trimmed.starts_with("• ")
         || trimmed.starts_with("- ")
         || trimmed.starts_with("* ")
         || trimmed.starts_with("▪ ")
+        || trimmed.starts_with("– ")
+    {
+        return true;
+    }
+
+    let lower = trimmed.to_ascii_lowercase();
+    for kw in [
+        "figura ",
+        "tabla ",
+        "cuadro ",
+        "gráfico ",
+        "grafico ",
+        "anexo ",
+        "capítulo ",
+        "capitulo ",
+        "apéndice ",
+        "apendice ",
+    ] {
+        if lower.starts_with(kw) {
+            return true;
+        }
+    }
+
+    // Numbered section/list markers: "1.", "2.1", "3.2.1 ", "1)", "(1)", "a)"
+    let mut chars = trimmed.chars().peekable();
+    if matches!(chars.peek(), Some('(')) {
+        chars.next();
+    }
+    let mut saw_digit = false;
+    let mut saw_dot = false;
+    while let Some(&ch) = chars.peek() {
+        if ch.is_ascii_digit() {
+            saw_digit = true;
+            chars.next();
+        } else if ch == '.' && saw_digit {
+            saw_dot = true;
+            chars.next();
+        } else {
+            break;
+        }
+    }
+    if saw_digit {
+        match chars.peek() {
+            Some(')') | Some(':') => return true,
+            Some(' ') if saw_dot => return true,
+            _ => {}
+        }
+    }
+
+    false
+}
+
+fn has_toc_leader(text: &str) -> bool {
+    let trimmed = text.trim();
+    if trimmed.contains("...") || trimmed.contains('…') || trimmed.contains(". . .") {
+        return true;
+    }
+    // Check trailing separated page number after multiple spaces (e.g. "3.1 Tema      5")
+    if let Some((head, tail)) = trimmed.rsplit_once("  ") {
+        let t = tail.trim();
+        if !head.trim().is_empty() && !t.is_empty() && t.len() <= 5 && t.chars().all(|c| c.is_ascii_digit()) {
+            return true;
+        }
+    }
+    false
 }
 
 fn strip_font_subset_prefix(name: &str) -> String {
@@ -355,7 +420,9 @@ pub fn extract_paragraphs_from_page(
             let ref_size = last.font_size.max(frag.font_size);
             let same_baseline = (last.mid_y() - frag.mid_y()).abs() <= ref_size * 0.42;
             let gap = frag.left - last.right;
-            let reasonable_x = gap <= ref_size * 1.45 && frag.left >= last.left - ref_size * 0.35;
+            let non_overlapping_x = gap >= -ref_size * 0.25;
+            let reasonable_x =
+                non_overlapping_x && gap <= ref_size * 1.45 && frag.left >= last.left - ref_size * 0.35;
             let blocked_by_line = barriers.has_vertical_between(
                 last.right,
                 frag.left,
@@ -363,9 +430,14 @@ pub fn extract_paragraphs_from_page(
                 last.top.max(frag.top),
             );
             let label_split = last.text.trim_end().ends_with(':') && gap > ref_size * 0.9;
+            let wide_style_split = gap > ref_size * 0.85
+                && (last.is_bold != frag.is_bold
+                    || last.is_italic != frag.is_italic
+                    || base_font_family(&last.font_name) != base_font_family(&frag.font_name));
             let style_compatible =
                 (last.font_size - frag.font_size).abs() <= ref_size * 0.25
-                    && last.color_hex == frag.color_hex;
+                    && last.color_hex == frag.color_hex
+                    && !wide_style_split;
 
             if same_baseline && reasonable_x && !blocked_by_line && !label_split && style_compatible {
                 let needs_space = gap > ref_size * 0.18
@@ -416,12 +488,13 @@ pub fn extract_paragraphs_from_page(
                 let vertical_step = prev.mid_y() - line.mid_y();
                 let valid_step = vertical_step >= prev.font_size * 0.75
                     && vertical_step <= prev.font_size * 1.65;
-                let left_aligned = (line.left - prev.left).abs() <= prev.font_size * 2.0;
+                let left_aligned = (line.left - prev.left).abs() <= prev.font_size * 0.65;
                 let overlap_w = line.right.min(prev.right) - line.left.max(prev.left);
                 let min_w = (line.right - line.left).min(prev.right - prev.left).max(1.0);
                 let centered_or_overlapping = overlap_w / min_w >= 0.5;
                 let same_style = line.color_hex == prev.color_hex
                     && line.is_bold == prev.is_bold
+                    && line.is_italic == prev.is_italic
                     && base_font_family(&line.font_name) == base_font_family(&prev.font_name);
 
                 let blocked_h = barriers.has_horizontal_between(
@@ -441,8 +514,11 @@ pub fn extract_paragraphs_from_page(
                     prev.text.trim_end().ends_with(':') && line.text.trim_end().ends_with(':');
                 let is_short_numeric_row = prev.text.trim().chars().all(|c| c.is_ascii_digit())
                     || line.text.trim().chars().all(|c| c.is_ascii_digit());
+                let is_toc_or_item = has_toc_leader(&prev.text)
+                    || has_toc_leader(&line.text)
+                    || starts_with_item_prefix(&line.text);
 
-                if size_ratio <= 0.12
+                if size_ratio <= 0.06
                     && valid_step
                     && (left_aligned || centered_or_overlapping)
                     && same_style
@@ -450,7 +526,7 @@ pub fn extract_paragraphs_from_page(
                     && !blocked_v
                     && !both_form_labels
                     && !is_short_numeric_row
-                    && !starts_with_bullet(&line.text)
+                    && !is_toc_or_item
                 {
                     belongs = true;
                 }
@@ -1194,6 +1270,66 @@ mod tests {
                 .find(|p| p.text.contains("Mi Título Canva"))
                 .unwrap();
             assert!((moved_title.bounds_pt.left - (old_x + 40.0)).abs() < 1.0);
+        });
+    }
+
+    #[test]
+    fn keeps_toc_entries_and_overlapping_inserted_box_separate() {
+        crate::pdf_engine::run_with_test_pdfium(|pdfium| {
+            let mut doc = pdfium.create_new_pdf().expect("create pdf");
+            let font = doc.fonts_mut().helvetica();
+            {
+                let mut page = doc
+                    .pages_mut()
+                    .create_page_at_start(PdfPagePaperSize::a4())
+                    .expect("create page");
+                for (i, line) in [
+                    "2.1 Objetivo General .......................... 4",
+                    "2.2 Objetivos Específicos ..................... 4",
+                    "Figura 1. Arquitectura en capas ............... 9",
+                    "Figura 2. Modelo entidad relación ............. 12",
+                ]
+                .iter()
+                .enumerate()
+                {
+                    page.objects_mut()
+                        .create_text_object(
+                            PdfPoints::new(72.0),
+                            PdfPoints::new(700.0 - i as f32 * 15.0),
+                            line,
+                            font,
+                            PdfPoints::new(11.0),
+                        )
+                        .unwrap();
+                }
+                page.regenerate_content().unwrap();
+            }
+
+            // Insert independent text box over existing lines
+            add_text_box_on_doc(
+                &mut doc,
+                0,
+                &AddTextBoxRequest {
+                    text: "Título Flotante".to_string(),
+                    x_pt: 120.0,
+                    y_top_pt: 695.0,
+                    max_width_pt: 200.0,
+                    font_size_pt: 11.0,
+                    font_name: "Arial".to_string(),
+                    is_bold: false,
+                    is_italic: false,
+                    color_hex: "#000000".to_string(),
+                    align: Some("left".to_string()),
+                    line_height_pt: None,
+                    single_line_no_wrap: true,
+                },
+            )
+            .unwrap();
+
+            let page = doc.pages().get(0).unwrap();
+            let paras = extract_paragraphs_from_page(&page).unwrap();
+            assert_eq!(paras.len(), 5, "Expected 4 TOC lines + 1 floating box, got: {:?}", paras.iter().map(|p| &p.text).collect::<Vec<_>>());
+            assert!(paras.iter().any(|p| p.text == "Título Flotante"));
         });
     }
 }

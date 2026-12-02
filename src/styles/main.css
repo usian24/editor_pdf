@@ -858,8 +858,8 @@ body,
   box-shadow: var(--page-shadow);
   flex-shrink: 0;
   overflow: hidden;
-  user-select: text;
-  -webkit-user-select: text;
+  user-select: none;
+  -webkit-user-select: none;
 }
 
 .pdf-page-canvas {
@@ -878,11 +878,25 @@ body,
   z-index: 9;
 }
 
+.pdf-sel-layer {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  z-index: 8;
+}
+
+.pdf-sel-rect {
+  position: absolute;
+  background: rgba(37, 99, 235, 0.34);
+  border-radius: 2px;
+  pointer-events: none;
+}
+
 .pdf-text-layer {
   position: absolute;
   inset: 0;
-  user-select: text;
-  -webkit-user-select: text;
+  user-select: none;
+  -webkit-user-select: none;
   pointer-events: auto;
   z-index: 8;
   cursor: text;
@@ -894,17 +908,16 @@ body,
   line-height: 1;
   white-space: pre;
   cursor: text;
-  user-select: text;
-  -webkit-user-select: text;
+  user-select: none;
+  -webkit-user-select: none;
+  pointer-events: none;
 }
 
 .pdf-text-layer.disabled,
 .pdf-text-layer.disabled .pdf-text-char {
   pointer-events: none;
-}
-
-.pdf-text-char::selection {
-  background: rgba(59, 130, 246, 0.38);
+  user-select: none;
+  -webkit-user-select: none;
 }
 
 .pdf-image-layer {
@@ -1072,7 +1085,7 @@ body,
 
 .inline-pdf-editor {
   position: absolute;
-  z-index: 25;
+  z-index: 35;
   box-sizing: border-box;
   background: transparent;
   border: none;
@@ -1080,7 +1093,7 @@ body,
   box-shadow: none;
   resize: none;
   overflow: hidden;
-  padding: 4px 5px;
+  padding: 5px 6px;
   margin: 0;
   white-space: pre-wrap;
   word-wrap: break-word;
@@ -1098,7 +1111,7 @@ body,
 /* Continuous thicker rounded Canva-style text/image frame */
 .inline-box-frame {
   position: absolute;
-  z-index: 26;
+  z-index: 36;
   pointer-events: none;
   border: 2.5px solid var(--accent);
   border-radius: 6px;
@@ -1119,10 +1132,10 @@ body,
   background: transparent;
 }
 
-.box-edge-n { left: 8px; right: 8px; top: -9px; height: 7px; }
-.box-edge-s { left: 8px; right: 8px; bottom: -9px; height: 7px; }
-.box-edge-w { top: 8px; bottom: 8px; left: -9px; width: 7px; }
-.box-edge-e { top: 8px; bottom: 8px; right: -9px; width: 7px; }
+.box-edge-n { left: 9px; right: 9px; top: -10px; height: 7px; }
+.box-edge-s { left: 9px; right: 9px; bottom: -10px; height: 7px; }
+.box-edge-w { top: 9px; bottom: 9px; left: -10px; width: 7px; }
+.box-edge-e { top: 9px; bottom: 9px; right: -10px; width: 7px; }
 
 .box-corner {
   position: absolute;

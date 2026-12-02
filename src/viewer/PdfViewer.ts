@@ -6,7 +6,9 @@ import {
   renderPageFrame,
   type DocumentInfo,
   type EditableParagraph,
+  type NormalizedRect,
   type PageDimension,
+  type RectPt,
   type SearchMatch,
   type TextCharRect,
 } from "../ipc/pdfClient";
@@ -39,6 +41,13 @@ export class PdfViewer {
   private renderedKeys = new Map<number, string>();
   private annotKeys = new Map<number, string>();
   private textLoaded = new Set<number>();
+  private charLayoutCache = new Map<number, TextCharRect[]>();
+  private selectedPdfState: {
+    pageIndex: number;
+    text: string;
+    normRects: NormalizedRect[];
+    rectsPt: RectPt[];
+  } | null = null;
   private paraCache = new Map<number, EditableParagraph[]>();
   private activeDocId = "";
   private activePageCount = 0;
@@ -227,8 +236,10 @@ export class PdfViewer {
       this.renderedKeys.delete(idx);
       this.annotKeys.delete(idx);
       this.textLoaded.delete(idx);
+      this.charLayoutCache.delete(idx);
       this.paraCache.delete(idx);
       this.imageLayer.invalidatePage(idx);
+      this.clearPdfSelection();
 
       const rect = slot.getBoundingClientRect();
       if (rect.bottom >= viewRect.top - 600 && rect.top <= viewRect.bottom + 600) {
@@ -283,21 +294,78 @@ export class PdfViewer {
     }
   }
 
-  public async getSelectionRichStyle(): Promise<RichCopiedText | null> {
-    const sel = window.getSelection();
-    const tab = store.getActiveTab();
-    if (!sel || sel.isCollapsed || sel.rangeCount === 0 || !tab) return null;
-    const text = sel.toString();
-    if (!text.trim()) return null;
+  public clearPdfSelection(): void {
+    this.selectedPdfState = null;
+    this.container.querySelectorAll<HTMLElement>(".pdf-sel-layer").forEach((el) => {
+      el.innerHTML = "";
+    });
+    window.getSelection()?.removeAllRanges();
+  }
 
-    const range = sel.getRangeAt(0);
-    const startNode =
-      range.startContainer.nodeType === Node.ELEMENT_NODE
-        ? (range.startContainer as HTMLElement)
-        : range.startContainer.parentElement;
-    const slot = startNode?.closest(".pdf-page-slot") as HTMLElement | null;
+  public getSelectedPlainText(): string {
+    return this.selectedPdfState?.text ?? "";
+  }
+
+  public getSelectedMarkupData(): { pageIndex: number; rectsPt: RectPt[] } | null {
+    if (!this.selectedPdfState || this.selectedPdfState.rectsPt.length === 0) {
+      return null;
+    }
+    return {
+      pageIndex: this.selectedPdfState.pageIndex,
+      rectsPt: this.selectedPdfState.rectsPt,
+    };
+  }
+
+  public getVisibleInsertionTarget(
+    boxWidthPt: number,
+    boxHeightPt: number
+  ): { pageIndex: number; xPt: number; yTopPt: number } | null {
+    const tab = store.getActiveTab();
+    if (!tab) return null;
+    const viewRect = this.container.getBoundingClientRect();
+    const viewCenterY = viewRect.top + viewRect.height * 0.5;
+    const viewCenterX = viewRect.left + viewRect.width * 0.5;
+
+    let bestSlot: HTMLElement | null = null;
+    let bestOverlap = -1;
+    this.container.querySelectorAll<HTMLElement>(".pdf-page-slot").forEach((slot) => {
+      const r = slot.getBoundingClientRect();
+      const overlap = Math.max(0, Math.min(r.bottom, viewRect.bottom) - Math.max(r.top, viewRect.top));
+      if (overlap > bestOverlap) {
+        bestOverlap = overlap;
+        bestSlot = slot;
+      }
+    });
+
+    const slot = bestSlot ?? this.container.querySelector<HTMLElement>(`.pdf-page-slot[data-page-index="${tab.currentPage}"]`);
     if (!slot) return null;
-    const pageIndex = Number(slot.dataset.pageIndex ?? "0");
+
+    const pageIndex = Number(slot.dataset.pageIndex ?? tab.currentPage);
+    const dim = tab.doc.pages[pageIndex];
+    if (!dim) return null;
+
+    const sr = slot.getBoundingClientRect();
+    const normX = (viewCenterX - sr.left) / Math.max(1, sr.width);
+    const normY = (viewCenterY - sr.top) / Math.max(1, sr.height);
+    const clampedNormX = Math.max(0.12, Math.min(0.88, Number.isFinite(normX) ? normX : 0.5));
+    const clampedNormY = Math.max(0.12, Math.min(0.88, Number.isFinite(normY) ? normY : 0.45));
+
+    const centerPtX = clampedNormX * dim.widthPt;
+    const centerPtY = (1 - clampedNormY) * dim.heightPt;
+    const xPt = Math.max(28, Math.min(dim.widthPt - boxWidthPt - 28, centerPtX - boxWidthPt * 0.5));
+    const yTopPt = Math.max(boxHeightPt + 36, Math.min(dim.heightPt - 36, centerPtY + boxHeightPt * 0.5));
+    return { pageIndex, xPt, yTopPt };
+  }
+
+  public async getSelectionRichStyle(): Promise<RichCopiedText | null> {
+    const tab = store.getActiveTab();
+    if (!tab) return null;
+    if (!this.selectedPdfState || !this.selectedPdfState.text.trim()) {
+      return null;
+    }
+    const { pageIndex, text, normRects } = this.selectedPdfState;
+    const firstRect = normRects[0];
+    if (!firstRect) return null;
 
     let paragraphs = this.paraCache.get(pageIndex);
     if (!paragraphs) {
@@ -305,22 +373,17 @@ export class PdfViewer {
       this.paraCache.set(pageIndex, paragraphs);
     }
 
-    const r = range.getBoundingClientRect();
-    const slotRect = slot.getBoundingClientRect();
-    const cx = (r.left + r.right) / 2;
-    const cy = (r.top + r.bottom) / 2;
-    const normX = (cx - slotRect.left) / Math.max(1, slotRect.width);
-    const normY = (cy - slotRect.top) / Math.max(1, slotRect.height);
+    const normX = (firstRect.left + firstRect.right) * 0.5;
+    const normY = (firstRect.top + firstRect.bottom) * 0.5;
 
     const hit =
       paragraphs.find(
         (p) =>
-          normX >= p.normBounds.left - 0.01 &&
-          normX <= p.normBounds.right + 0.01 &&
-          normY >= p.normBounds.top - 0.01 &&
-          normY <= p.normBounds.bottom + 0.01
-      ) ??
-      paragraphs.find((p) => p.text.includes(text.trim()));
+          normX >= p.normBounds.left - 0.015 &&
+          normX <= p.normBounds.right + 0.015 &&
+          normY >= p.normBounds.top - 0.015 &&
+          normY <= p.normBounds.bottom + 0.015
+      ) ?? paragraphs.find((p) => p.text.includes(text.trim()));
 
     if (!hit) return null;
     return {
@@ -340,7 +403,9 @@ export class PdfViewer {
   public async openNewestMatchingText(
     pageIndex: number,
     targetText: string,
-    selectAll = true
+    selectAll = true,
+    expectedXPt?: number,
+    expectedYTopPt?: number
   ): Promise<void> {
     const tab = store.getActiveTab();
     if (!tab) return;
@@ -363,9 +428,21 @@ export class PdfViewer {
     if (!editLayer) return;
     this.mountHitBoxes(slot, tab, pageIndex, paras);
 
-    // Pick the last matching item (most recently inserted object sits at end of object list)
     const firstLine = targetText.split("\n")[0]?.trim() || targetText;
-    const found = [...paras].reverse().find((p) => p.text.includes(firstLine));
+    const candidates = paras.filter((p) => p.text.includes(firstLine));
+    let found: EditableParagraph | undefined;
+    if (candidates.length > 0 && expectedXPt !== undefined && expectedYTopPt !== undefined) {
+      found = [...candidates].sort((a, b) => {
+        const da = Math.hypot(a.boundsPt.left - expectedXPt, a.boundsPt.top - expectedYTopPt);
+        const db = Math.hypot(b.boundsPt.left - expectedXPt, b.boundsPt.top - expectedYTopPt);
+        if (Math.abs(da - db) > 8) return da - db;
+        const maxObjA = Math.max(0, ...a.objectIndices);
+        const maxObjB = Math.max(0, ...b.objectIndices);
+        return maxObjB - maxObjA;
+      })[0];
+    } else {
+      found = [...candidates].reverse()[0];
+    }
     if (found) {
       const fakeEvt = {
         clientX: slot.getBoundingClientRect().left + found.normBounds.right * slot.clientWidth,
@@ -382,6 +459,8 @@ export class PdfViewer {
     this.observer = null;
     this.renderedKeys.clear();
     this.textLoaded.clear();
+    this.charLayoutCache.clear();
+    this.selectedPdfState = null;
     this.paraCache.clear();
     this.activeDocId = "";
     this.activePageCount = 0;
@@ -428,20 +507,14 @@ export class PdfViewer {
       const maskLayer = document.createElement("div");
       maskLayer.className = "pdf-mask-layer";
 
+      const selLayer = document.createElement("div");
+      selLayer.className = "pdf-sel-layer";
+
       const textLayer = document.createElement("div");
       textLayer.className = "pdf-text-layer";
-      textLayer.addEventListener("mousedown", (e) => {
-        if (this.currentToolMode !== "select") return;
-        const t = e.target as HTMLElement;
-        if (t.classList.contains("pdf-text-char")) return;
-        const activeTab = store.getActiveTab();
-        if (!activeTab) return;
-        this.imageLayer.tryHandlePoint(slot, activeTab, page.index, e, "mousedown");
-      });
+      this.bindTextLayerSelection(slot, textLayer, page.index);
       textLayer.addEventListener("contextmenu", (e) => {
         if (this.currentToolMode !== "select") return;
-        const t = e.target as HTMLElement;
-        if (t.classList.contains("pdf-text-char")) return;
         const activeTab = store.getActiveTab();
         if (!activeTab) return;
         this.imageLayer.tryHandlePoint(slot, activeTab, page.index, e, "contextmenu");
@@ -469,7 +542,7 @@ export class PdfViewer {
         void this.handleDirectDoubleClick(slot, activeTab, page.index, e);
       });
 
-      slot.append(canvas, maskLayer, searchLayer, imageLayer, textLayer, editLayer, annotLayer);
+      slot.append(canvas, maskLayer, selLayer, searchLayer, imageLayer, textLayer, editLayer, annotLayer);
       frag.appendChild(slot);
     }
 
@@ -581,7 +654,7 @@ export class PdfViewer {
         const chars = await getPageTextLayout(tab.doc.docId, pageIndex);
         const textLayer = slot.querySelector<HTMLElement>(".pdf-text-layer");
         if (textLayer) {
-          this.renderTextLayer(textLayer, chars);
+          this.renderTextLayer(textLayer, chars, pageIndex);
         }
       } catch (err) {
         console.error("Text layout error page", pageIndex, err);
@@ -625,6 +698,9 @@ export class PdfViewer {
       editLayer.classList.toggle("active", isEdit);
       if (textLayer) {
         textLayer.classList.toggle("disabled", isEdit || isAnnot);
+      }
+      if (isEdit || isAnnot) {
+        this.clearPdfSelection();
       }
       if (!isEdit) {
         editLayer.innerHTML = "";
@@ -900,11 +976,26 @@ export class PdfViewer {
   private findCharOffsetAtPoint(
     text: string,
     clickOffsetX: number,
-    fontCss: string
+    fontCss: string,
+    isDragEnd = false
   ): number {
     const ctx = this.measureCanvas.getContext("2d");
     if (!ctx || clickOffsetX <= 0) return 0;
     ctx.font = fontCss;
+    if (isDragEnd) {
+      let idx = 0;
+      for (let i = 1; i <= text.length; i++) {
+        const prevW = ctx.measureText(text.slice(0, i - 1)).width;
+        const curW = ctx.measureText(text.slice(0, i)).width;
+        const thresh = prevW + (curW - prevW) * 0.24;
+        if (clickOffsetX >= thresh) {
+          idx = i;
+        } else {
+          break;
+        }
+      }
+      return idx;
+    }
     let bestIdx = text.length;
     let bestDiff = Infinity;
     for (let i = 0; i <= text.length; i++) {
@@ -991,6 +1082,8 @@ export class PdfViewer {
   ): Promise<void> {
     this.imageLayer.clearSelection();
     this.imageLayer.closeContextMenu();
+    this.clearPdfSelection();
+    window.setTimeout(() => this.clearPdfSelection(), 0);
     const pageDim = tab.doc.pages[pageIndex];
     if (!pageDim) return;
 
@@ -1094,7 +1187,7 @@ export class PdfViewer {
       textarea.value = para.text;
       textarea.spellcheck = false;
 
-      let singleLineNoWrap = isSingleLine && para.inTableCell;
+      let singleLineNoWrap = isSingleLine;
       let widthManuallyResized = false;
       let wrapWidthPt = para.maxWidthPt;
       let curLeftPx = initialLeftPx;
@@ -1186,8 +1279,8 @@ export class PdfViewer {
         btnAlignR.classList.toggle("active", align === "right");
       };
 
-      const PAD_X = 5;
-      const PAD_Y = 4;
+      const PAD_X = 6;
+      const PAD_Y = 5;
 
       const measureMaxLinePx = (): number => {
         const ctx = this.measureCanvas.getContext("2d");
@@ -1222,8 +1315,23 @@ export class PdfViewer {
               ? (para.boundsPt.right - para.boundsPt.left) * pxPerPt + 6
               : 0;
           curWidthPx = Math.max(28, measureMaxLinePx(), origSpanPx);
+          if (!dirty && textarea.value === para.text && textarea.value.length > 1) {
+            const pdfTextPx = (para.boundsPt.right - para.boundsPt.left) * pxPerPt;
+            const cssTextPx = Math.max(1, measureMaxLinePx() - 14);
+            const perChar = (pdfTextPx - cssTextPx) / (textarea.value.length - 1);
+            if (Math.abs(perChar) <= 0.9 && pdfTextPx > 12) {
+              textarea.style.letterSpacing = `${perChar.toFixed(3)}px`;
+            } else {
+              textarea.style.letterSpacing = "normal";
+            }
+          } else {
+            textarea.style.letterSpacing = "normal";
+          }
         } else if (!widthManuallyResized) {
-          curWidthPx = Math.max(48, wrapWidthPt * pxPerPt);
+          textarea.style.letterSpacing = "normal";
+          curWidthPx = Math.max(48, wrapWidthPt * pxPerPt * 1.03);
+        } else {
+          textarea.style.letterSpacing = "normal";
         }
 
         const totalW = curWidthPx + PAD_X * 2;
@@ -1339,13 +1447,72 @@ export class PdfViewer {
 
       const activeHits: HTMLElement[] = [];
       editLayer.querySelectorAll<HTMLElement>(".edit-para-hit").forEach((el) => {
-        if (el.dataset.paraId === para.id) {
-          el.style.pointerEvents = "none";
-          activeHits.push(el);
-        }
+        el.style.pointerEvents = "none";
+        activeHits.push(el);
       });
 
+      let mousedownInsideBox = false;
+      const isInsideKeepAliveTarget = (target: HTMLElement | null): boolean => {
+        if (!target) return false;
+        return Boolean(
+          target === textarea ||
+            textarea.contains(target) ||
+            target === boxFrame ||
+            boxFrame.contains(target) ||
+            target.closest(".ribbon-tab-content") ||
+            target.closest(".ribbon-tabs") ||
+            target.closest(".word-header") ||
+            target.closest(".scarlet-context-menu")
+        );
+      };
+
+      const onDocMouseDown = (e: MouseEvent) => {
+        if (closed) return;
+        const target = e.target as HTMLElement | null;
+        if (isInsideKeepAliveTarget(target)) {
+          mousedownInsideBox = true;
+          if (
+            target &&
+            (target === boxFrame || boxFrame.contains(target)) &&
+            !target.closest(".box-edge") &&
+            !target.closest(".box-corner") &&
+            !target.closest(".box-side")
+          ) {
+            boxSelected = false;
+            boxFrame.classList.remove("box-selected");
+            window.setTimeout(() => {
+              if (!closed && document.activeElement !== textarea) {
+                textarea.focus({ preventScroll: true });
+              }
+            }, 0);
+          }
+          return;
+        }
+
+        // Only close the red box when the user genuinely clicks OUTSIDE it
+        mousedownInsideBox = false;
+        const dxPt = (curLeftPx - initialLeftPx) / pxPerPt;
+        const dyPt = -(curTopPx - initialTopPx) / pxPerPt;
+        const moved = Math.abs(dxPt) > 0.25 || Math.abs(dyPt) > 0.25;
+        if (dirty || moved || textarea.value !== para.text) {
+          void commit();
+        } else {
+          cancel();
+        }
+      };
+
+      const onDocMouseUp = () => {
+        window.setTimeout(() => {
+          mousedownInsideBox = false;
+        }, 0);
+      };
+
+      document.addEventListener("mousedown", onDocMouseDown, true);
+      window.addEventListener("mouseup", onDocMouseUp, true);
+
       const cleanupEditor = () => {
+        document.removeEventListener("mousedown", onDocMouseDown, true);
+        window.removeEventListener("mouseup", onDocMouseUp, true);
         for (const el of activeHits) {
           el.style.pointerEvents = "";
         }
@@ -1705,7 +1872,17 @@ export class PdfViewer {
 
       textarea.addEventListener("blur", () => {
         window.setTimeout(() => {
-          if (closed || this.interactingWithRibbon || isDraggingBox || boxSelected) return;
+          if (
+            closed ||
+            this.interactingWithRibbon ||
+            isDraggingBox ||
+            boxSelected ||
+            mousedownInsideBox ||
+            document.activeElement === textarea ||
+            document.activeElement === boxFrame
+          ) {
+            return;
+          }
           const dxPt = (curLeftPx - initialLeftPx) / pxPerPt;
           const dyPt = -(curTopPx - initialTopPx) / pxPerPt;
           const moved = Math.abs(dxPt) > 0.25 || Math.abs(dyPt) > 0.25;
@@ -1737,20 +1914,21 @@ export class PdfViewer {
         ? [{ startIdx: 0, text: para.text }]
         : this.buildVisualLines(para.text, curWidthPx, fontCss);
 
-      const findOffsetAtClient = (cx: number, cy: number): number => {
+      const findOffsetAtClient = (cx: number, cy: number, isDragEnd = false): number => {
         const relY = cy - (slotRect.top + curTopPx);
         const relX = cx - (slotRect.left + curLeftPx);
         const row = Math.max(0, Math.min(visualLines.length - 1, Math.floor(relY / Math.max(1, linePx))));
         const vLine = visualLines[row];
-        return vLine.startIdx + this.findCharOffsetAtPoint(vLine.text, relX, fontCss);
+        return vLine.startIdx + this.findCharOffsetAtPoint(vLine.text, relX, fontCss, isDragEnd);
       };
 
-      const charOffset = findOffsetAtClient(clickEvent.clientX, clickEvent.clientY);
+      const charOffset = findOffsetAtClient(clickEvent.clientX, clickEvent.clientY, false);
 
       textarea.focus();
       if (dragStartEvent) {
-        const startOff = findOffsetAtClient(dragStartEvent.clientX, dragStartEvent.clientY);
-        textarea.setSelectionRange(Math.min(startOff, charOffset), Math.max(startOff, charOffset));
+        const startOff = findOffsetAtClient(dragStartEvent.clientX, dragStartEvent.clientY, false);
+        const endOff = findOffsetAtClient(clickEvent.clientX, clickEvent.clientY, true);
+        textarea.setSelectionRange(Math.min(startOff, endOff), Math.max(startOff, endOff));
       } else if (selectAll) {
         textarea.select();
       } else if (selectWord) {
@@ -1764,23 +1942,267 @@ export class PdfViewer {
     }
   }
 
-  private renderTextLayer(layer: HTMLElement, chars: TextCharRect[]): void {
-    layer.innerHTML = "";
-    const frag = document.createDocumentFragment();
-    for (const c of chars) {
-      const span = document.createElement("span");
-      span.className = "pdf-text-char";
-      span.textContent = c.ch;
-      const w = Math.max(0.004, c.right - c.left);
-      const h = Math.max(0.008, c.bottom - c.top);
-      span.style.left = `${(c.left * 100).toFixed(3)}%`;
-      span.style.top = `${(c.top * 100).toFixed(3)}%`;
-      span.style.width = `${(w * 100).toFixed(3)}%`;
-      span.style.height = `${(h * 100).toFixed(3)}%`;
-      span.style.fontSize = `${Math.max(6, Math.round(h * layer.clientHeight * 0.92))}px`;
-      frag.appendChild(span);
+  private findCharAtNormPoint(
+    chars: TextCharRect[],
+    normX: number,
+    normY: number,
+    strictOnly: boolean,
+    anchorIdx?: number
+  ): number {
+    if (chars.length === 0) return -1;
+
+    if (strictOnly) {
+      let best = -1;
+      let bestDist = Infinity;
+      for (let i = 0; i < chars.length; i++) {
+        const c = chars[i];
+        if (
+          normX >= c.left - 0.005 &&
+          normX <= c.right + 0.005 &&
+          normY >= c.top - 0.005 &&
+          normY <= c.bottom + 0.005
+        ) {
+          const cx = (c.left + c.right) * 0.5;
+          const cy = (c.top + c.bottom) * 0.5;
+          const d = Math.hypot(normX - cx, normY - cy);
+          if (d < bestDist) {
+            bestDist = d;
+            best = i;
+          }
+        }
+      }
+      return best;
     }
-    layer.appendChild(frag);
+
+    // Collect chars on the vertical row closest to normY
+    let rowIndices: number[] = [];
+    for (let i = 0; i < chars.length; i++) {
+      const c = chars[i];
+      if (normY >= c.top - 0.006 && normY <= c.bottom + 0.006) {
+        rowIndices.push(i);
+      }
+    }
+    if (rowIndices.length === 0) {
+      let nearestIdx = 0;
+      let nearestDy = Infinity;
+      for (let i = 0; i < chars.length; i++) {
+        const midY = (chars[i].top + chars[i].bottom) * 0.5;
+        const dy = Math.abs(normY - midY);
+        if (dy < nearestDy) {
+          nearestDy = dy;
+          nearestIdx = i;
+        }
+      }
+      const refMidY = (chars[nearestIdx].top + chars[nearestIdx].bottom) * 0.5;
+      const refH = Math.max(0.01, chars[nearestIdx].bottom - chars[nearestIdx].top);
+      rowIndices = [];
+      for (let i = 0; i < chars.length; i++) {
+        const midY = (chars[i].top + chars[i].bottom) * 0.5;
+        if (Math.abs(midY - refMidY) <= refH * 0.7) {
+          rowIndices.push(i);
+        }
+      }
+    }
+
+    if (rowIndices.length === 0) return anchorIdx ?? 0;
+
+    // Sort row chars left-to-right geometrically so end-of-word detection is exact
+    rowIndices.sort((a, b) => chars[a].left - chars[b].left);
+
+    const anchor = anchorIdx !== undefined ? chars[anchorIdx] : null;
+    const draggingBackward =
+      anchor !== null &&
+      (normY < anchor.top - 0.006 ||
+        (normY <= anchor.bottom + 0.006 && normX < anchor.left));
+
+    if (!draggingBackward) {
+      let chosen = rowIndices[0];
+      for (const idx of rowIndices) {
+        const c = chars[idx];
+        const w = Math.max(0.002, c.right - c.left);
+        // 22% penetration into a glyph includes trailing chars like 'r' in "hacer"
+        if (normX >= c.left + w * 0.22) {
+          chosen = idx;
+        }
+      }
+      return chosen;
+    } else {
+      let chosen = rowIndices[rowIndices.length - 1];
+      for (let j = rowIndices.length - 1; j >= 0; j--) {
+        const idx = rowIndices[j];
+        const c = chars[idx];
+        const w = Math.max(0.002, c.right - c.left);
+        if (normX <= c.right - w * 0.22) {
+          chosen = idx;
+        }
+      }
+      return chosen;
+    }
+  }
+
+  private renderSelectionSpan(
+    slot: HTMLElement,
+    tab: TabSession,
+    pageIndex: number,
+    chars: TextCharRect[],
+    idxA: number,
+    idxB: number
+  ): void {
+    const selLayer = slot.querySelector<HTMLElement>(".pdf-sel-layer");
+    const dim = tab.doc.pages[pageIndex];
+    if (!selLayer || !dim) return;
+    selLayer.innerHTML = "";
+
+    const lo = Math.max(0, Math.min(idxA, idxB));
+    const hi = Math.min(chars.length - 1, Math.max(idxA, idxB));
+    if (lo > hi) {
+      this.selectedPdfState = null;
+      return;
+    }
+
+    const lineRects: NormalizedRect[] = [];
+    let text = "";
+    let prevChar: TextCharRect | null = null;
+
+    for (let i = lo; i <= hi; i++) {
+      const c = chars[i];
+      if (!c.ch) continue;
+      if (prevChar) {
+        const prevMidY = (prevChar.top + prevChar.bottom) * 0.5;
+        const curMidY = (c.top + c.bottom) * 0.5;
+        const lineTol = Math.max(0.008, (prevChar.bottom - prevChar.top) * 0.7);
+        if (Math.abs(curMidY - prevMidY) > lineTol || c.left < prevChar.left - 0.02) {
+          if (!text.endsWith("\n")) text += "\n";
+        } else {
+          const gap = c.left - prevChar.right;
+          const charW = Math.max(0.003, prevChar.right - prevChar.left);
+          if (gap > charW * 0.35 && !text.endsWith(" ") && !text.endsWith("\n") && c.ch !== " ") {
+            text += " ";
+          }
+        }
+      }
+      text += c.ch;
+
+      const curBox: NormalizedRect = {
+        left: c.left,
+        top: c.top,
+        right: Math.max(c.left + 0.003, c.right),
+        bottom: Math.max(c.top + 0.008, c.bottom),
+      };
+
+      const lastLine = lineRects[lineRects.length - 1];
+      if (lastLine) {
+        const lastMidY = (lastLine.top + lastLine.bottom) * 0.5;
+        const curMidY = (curBox.top + curBox.bottom) * 0.5;
+        const sameRow =
+          Math.abs(curMidY - lastMidY) <= Math.max(lastLine.bottom - lastLine.top, curBox.bottom - curBox.top) * 0.75 &&
+          curBox.left >= lastLine.left - 0.02 &&
+          curBox.left <= lastLine.right + 0.05;
+        if (sameRow) {
+          lastLine.left = Math.min(lastLine.left, curBox.left);
+          lastLine.top = Math.min(lastLine.top, curBox.top);
+          lastLine.right = Math.max(lastLine.right, curBox.right);
+          lastLine.bottom = Math.max(lastLine.bottom, curBox.bottom);
+        } else {
+          lineRects.push(curBox);
+        }
+      } else {
+        lineRects.push(curBox);
+      }
+
+      prevChar = c;
+    }
+
+    const frag = document.createDocumentFragment();
+    const rectsPt: RectPt[] = [];
+    for (const r of lineRects) {
+      const div = document.createElement("div");
+      div.className = "pdf-sel-rect";
+      div.style.left = `${(r.left * 100).toFixed(3)}%`;
+      div.style.top = `${(r.top * 100).toFixed(3)}%`;
+      div.style.width = `${Math.max(0.3, (r.right - r.left) * 100).toFixed(3)}%`;
+      div.style.height = `${Math.max(0.8, (r.bottom - r.top) * 100).toFixed(3)}%`;
+      frag.appendChild(div);
+
+      rectsPt.push({
+        left: r.left * dim.widthPt,
+        right: r.right * dim.widthPt,
+        top: (1 - r.top) * dim.heightPt,
+        bottom: (1 - r.bottom) * dim.heightPt,
+      });
+    }
+    selLayer.appendChild(frag);
+    this.selectedPdfState = {
+      pageIndex,
+      text,
+      normRects: lineRects,
+      rectsPt,
+    };
+  }
+
+  private bindTextLayerSelection(
+    slot: HTMLElement,
+    textLayer: HTMLElement,
+    pageIndex: number
+  ): void {
+    textLayer.addEventListener("mousedown", (e) => {
+      if (this.currentToolMode !== "select" || e.button !== 0) return;
+      const activeTab = store.getActiveTab();
+      if (!activeTab) return;
+
+      const chars = this.charLayoutCache.get(pageIndex) ?? [];
+      const slotRect = slot.getBoundingClientRect();
+      const normX = (e.clientX - slotRect.left) / Math.max(1, slotRect.width);
+      const normY = (e.clientY - slotRect.top) / Math.max(1, slotRect.height);
+
+      let anchorIdx = this.findCharAtNormPoint(chars, normX, normY, true);
+      if (anchorIdx === -1) {
+        if (this.imageLayer.tryHandlePoint(slot, activeTab, pageIndex, e, "mousedown")) {
+          this.clearPdfSelection();
+          return;
+        }
+      }
+
+      e.preventDefault();
+      this.clearPdfSelection();
+
+      const startX = e.clientX;
+      const startY = e.clientY;
+      let didDrag = false;
+
+      const onMove = (me: MouseEvent) => {
+        if (!didDrag && Math.hypot(me.clientX - startX, me.clientY - startY) < 3) return;
+        didDrag = true;
+        const sr = slot.getBoundingClientRect();
+        const nx = (me.clientX - sr.left) / Math.max(1, sr.width);
+        const ny = (me.clientY - sr.top) / Math.max(1, sr.height);
+        if (anchorIdx === -1) {
+          anchorIdx = this.findCharAtNormPoint(chars, nx, ny, true);
+          if (anchorIdx === -1) return;
+        }
+        const focusIdx = this.findCharAtNormPoint(chars, nx, ny, false, anchorIdx);
+        if (focusIdx !== -1) {
+          this.renderSelectionSpan(slot, activeTab, pageIndex, chars, anchorIdx, focusIdx);
+        }
+      };
+
+      const onUp = () => {
+        window.removeEventListener("mousemove", onMove);
+        window.removeEventListener("mouseup", onUp);
+      };
+
+      window.addEventListener("mousemove", onMove);
+      window.addEventListener("mouseup", onUp);
+    });
+  }
+
+  private renderTextLayer(
+    layer: HTMLElement,
+    chars: TextCharRect[],
+    pageIndex: number
+  ): void {
+    this.charLayoutCache.set(pageIndex, chars);
+    layer.innerHTML = "";
   }
 
   private updateSearchHighlights(

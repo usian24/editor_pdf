@@ -930,11 +930,9 @@ async function handleRedo(): Promise<void> {
 async function handleAddPreset(kind: "title" | "subtitle" | "paragraph"): Promise<void> {
   const tab = store.getActiveTab();
   if (!tab) return;
-  const pageIdx = tab.currentPage;
-  const dim = tab.doc.pages[pageIdx];
-  if (!dim) return;
+  const fallbackPageIdx = tab.currentPage;
 
-  const boxW = kind === "paragraph" ? Math.min(360, dim.widthPt * 0.65) : Math.min(300, dim.widthPt * 0.6);
+  const boxW = kind === "paragraph" ? 300 : kind === "subtitle" ? 220 : 200;
   const text =
     kind === "title"
       ? "Título"
@@ -943,16 +941,17 @@ async function handleAddPreset(kind: "title" | "subtitle" | "paragraph"): Promis
       : "Escribe tu párrafo aquí...";
   const fontSizePt = kind === "title" ? 24 : kind === "subtitle" ? 16 : 11;
   const isBold = kind === "title" || kind === "subtitle";
+  const estHeightPt = fontSizePt * 1.4;
+
+  const target = viewer.getVisibleInsertionTarget(boxW, estHeightPt);
+  const pageIdx = target?.pageIndex ?? fallbackPageIdx;
+  const dim = tab.doc.pages[pageIdx];
+  if (!dim) return;
+
   const xPt =
-    kind === "paragraph"
-      ? Math.max(48, (dim.widthPt - boxW) * 0.5)
-      : Math.max(48, (dim.widthPt - boxW) * 0.5);
+    target?.xPt ?? Math.max(48, (dim.widthPt - boxW) * 0.5);
   const yTopPt =
-    kind === "title"
-      ? dim.heightPt * 0.82
-      : kind === "subtitle"
-      ? dim.heightPt * 0.52
-      : dim.heightPt * 0.48;
+    target?.yTopPt ?? Math.min(dim.heightPt - 48, dim.heightPt * 0.55);
 
   try {
     const updated = await addTextBox(tab.doc.docId, pageIdx, {
@@ -965,7 +964,7 @@ async function handleAddPreset(kind: "title" | "subtitle" | "paragraph"): Promis
       isBold,
       isItalic: false,
       colorHex: "#111827",
-      align: kind === "paragraph" ? "left" : "center",
+      align: "left",
     });
     store.update((draft) => {
       const t = draft.tabs.find((x) => x.doc.docId === tab.doc.docId);
@@ -975,9 +974,9 @@ async function handleAddPreset(kind: "title" | "subtitle" | "paragraph"): Promis
       }
       draft.toolMode = "edit-text";
       draft.statusMessage =
-        "Arrastra los bordes del marco para mover o las esquinas para adaptar el tamaño";
+        "Caja independiente lista: escribe o arrastra los bordes del marco para ubicarla";
     });
-    await viewer.openNewestMatchingText(pageIdx, text, true);
+    await viewer.openNewestMatchingText(pageIdx, text, true, xPt, yTopPt);
   } catch (err) {
     showToast(`Error al insertar texto: ${String(err)}`);
   }
@@ -1138,8 +1137,13 @@ async function handleMarkupClick(
   label: string
 ): Promise<void> {
   try {
-    const res = await applyMarkupToDomSelection(kind, store.get().highlightColor);
+    const res = await applyMarkupToDomSelection(
+      kind,
+      store.get().highlightColor,
+      viewer.getSelectedMarkupData()
+    );
     if (res) {
+      viewer.clearPdfSelection();
       store.update((draft) => {
         const t = draft.tabs.find((x) => x.doc.docId === res.updated.docId);
         if (t) {
@@ -1469,6 +1473,26 @@ window.addEventListener("keydown", (e) => {
         void pasteRichClone(store.get().copiedStyle!);
       }
     }
+  } else if (ctrl && e.key.toLowerCase() === "c") {
+    if (!viewer.hasActiveEdit() && !sidebar.isFocused()) {
+      const selText = viewer.getSelectedPlainText();
+      if (selText) {
+        e.preventDefault();
+        void navigator.clipboard?.writeText(selText).catch(() => undefined);
+        void viewer.getSelectionRichStyle().then((snap) => {
+          if (snap) {
+            store.update((d) => {
+              d.copiedStyle = snap;
+              d.statusMessage = `Copiado (${snap.fontName} ${Number(snap.fontSizePt.toFixed(1))}pt)`;
+            });
+          } else {
+            store.update((d) => {
+              d.statusMessage = "Texto copiado al portapapeles";
+            });
+          }
+        });
+      }
+    }
   } else if (ctrl && e.key.toLowerCase() === "v") {
     if (sidebar.isFocused() && store.get().copiedPage) return;
     const tag = document.activeElement?.tagName;
@@ -1530,8 +1554,13 @@ window.addEventListener("keydown", (e) => {
 });
 
 // Rich copy capture from PDF text selection (Select mode Ctrl+C)
-window.addEventListener("copy", () => {
+window.addEventListener("copy", (e) => {
   if (viewer.hasActiveEdit()) return;
+  const selText = viewer.getSelectedPlainText();
+  if (selText && e.clipboardData) {
+    e.preventDefault();
+    e.clipboardData.setData("text/plain", selText);
+  }
   void viewer.getSelectionRichStyle().then((snap) => {
     if (snap) {
       store.update((d) => {
