@@ -57,7 +57,6 @@ export class PdfViewer {
   private lastRenderedToolMode: ToolMode | null = null;
   private activeEdit: ActiveInlineEdit | null = null;
   private isOpeningEditor = false;
-  private interactingWithRibbon = false;
   private measureCanvas = document.createElement("canvas");
   private isGrabbing = false;
   private grabStart = { x: 0, y: 0, scrollLeft: 0, scrollTop: 0 };
@@ -761,7 +760,7 @@ export class PdfViewer {
 
     const editLayer = slot.querySelector<HTMLElement>(".pdf-edit-layer");
     if (editLayer) {
-      await this.openInlineEditor(editLayer, slot, tab, pageIndex, hit, event, true);
+      await this.openInlineEditor(editLayer, slot, tab, pageIndex, hit, event, false);
     }
   }
 
@@ -907,7 +906,7 @@ export class PdfViewer {
       });
       hit.addEventListener("dblclick", (e) => {
         e.stopPropagation();
-        void this.openInlineEditor(editLayer, slot, tab, pageIndex, para, e, true);
+        void this.openInlineEditor(editLayer, slot, tab, pageIndex, para, e, false);
       });
       editLayer.appendChild(hit);
     }
@@ -1168,10 +1167,10 @@ export class PdfViewer {
         for (const r of rectsToMask) {
           const patch = document.createElement("div");
           patch.style.position = "absolute";
-          patch.style.left = `calc(${(r.left * 100).toFixed(3)}% - 1.5px)`;
-          patch.style.top = `calc(${(r.top * 100).toFixed(3)}% - 1.5px)`;
-          patch.style.width = `calc(${((r.right - r.left) * 100).toFixed(3)}% + 3.5px)`;
-          patch.style.height = `calc(${((r.bottom - r.top) * 100).toFixed(3)}% + 2.5px)`;
+          patch.style.left = `calc(${(r.left * 100).toFixed(3)}% - 0.5px)`;
+          patch.style.top = `calc(${(r.top * 100).toFixed(3)}% - 0.5px)`;
+          patch.style.width = `calc(${((r.right - r.left) * 100).toFixed(3)}% + 1.5px)`;
+          patch.style.height = `calc(${((r.bottom - r.top) * 100).toFixed(3)}% + 1px)`;
           patch.style.background = bgSample;
           maskLayer.appendChild(patch);
         }
@@ -1201,7 +1200,6 @@ export class PdfViewer {
       boxFrame.className = "inline-box-frame";
       boxFrame.tabIndex = -1;
 
-      let isDraggingBox = false;
       let boxSelected = false;
 
       const selectBoxFrame = () => {
@@ -1227,7 +1225,6 @@ export class PdfViewer {
         edge.addEventListener("mousedown", (e) => {
           e.preventDefault();
           e.stopPropagation();
-          isDraggingBox = true;
           const startX = e.clientX;
           const startY = e.clientY;
           const startLeft = curLeftPx;
@@ -1241,7 +1238,6 @@ export class PdfViewer {
           const onUp = () => {
             window.removeEventListener("mousemove", onMove);
             window.removeEventListener("mouseup", onUp);
-            isDraggingBox = false;
             selectBoxFrame();
           };
           window.addEventListener("mousemove", onMove);
@@ -1279,8 +1275,8 @@ export class PdfViewer {
         btnAlignR.classList.toggle("active", align === "right");
       };
 
-      const PAD_X = 6;
-      const PAD_Y = 5;
+      const PAD_X = 2;
+      const PAD_Y = 1;
 
       const measureMaxLinePx = (): number => {
         const ctx = this.measureCanvas.getContext("2d");
@@ -1362,7 +1358,6 @@ export class PdfViewer {
         handle.addEventListener("mousedown", (e) => {
           e.preventDefault();
           e.stopPropagation();
-          isDraggingBox = true;
           const startX = e.clientX;
           const startY = e.clientY;
           const startLeft = curLeftPx;
@@ -1400,7 +1395,6 @@ export class PdfViewer {
           const onUp = () => {
             window.removeEventListener("mousemove", onMove);
             window.removeEventListener("mouseup", onUp);
-            isDraggingBox = false;
             textarea.focus();
           };
           window.addEventListener("mousemove", onMove);
@@ -1417,7 +1411,6 @@ export class PdfViewer {
         handle.addEventListener("mousedown", (e) => {
           e.preventDefault();
           e.stopPropagation();
-          isDraggingBox = true;
           const startX = e.clientX;
           const startLeft = curLeftPx;
           const startW = Math.max(28, curWidthPx);
@@ -1436,7 +1429,6 @@ export class PdfViewer {
           const onUp = () => {
             window.removeEventListener("mousemove", onMove);
             window.removeEventListener("mouseup", onUp);
-            isDraggingBox = false;
             textarea.focus();
           };
           window.addEventListener("mousemove", onMove);
@@ -1451,7 +1443,6 @@ export class PdfViewer {
         activeHits.push(el);
       });
 
-      let mousedownInsideBox = false;
       const isInsideKeepAliveTarget = (target: HTMLElement | null): boolean => {
         if (!target) return false;
         return Boolean(
@@ -1469,28 +1460,45 @@ export class PdfViewer {
       const onDocMouseDown = (e: MouseEvent) => {
         if (closed) return;
         const target = e.target as HTMLElement | null;
-        if (isInsideKeepAliveTarget(target)) {
-          mousedownInsideBox = true;
+        const br = boxFrame.getBoundingClientRect();
+        const insideRect =
+          br.width > 0 &&
+          br.height > 0 &&
+          e.clientX >= br.left - 3 &&
+          e.clientX <= br.right + 3 &&
+          e.clientY >= br.top - 3 &&
+          e.clientY <= br.bottom + 3;
+
+        if (insideRect || isInsideKeepAliveTarget(target)) {
           if (
             target &&
-            (target === boxFrame || boxFrame.contains(target)) &&
             !target.closest(".box-edge") &&
             !target.closest(".box-corner") &&
-            !target.closest(".box-side")
+            !target.closest(".box-side") &&
+            !target.closest(".ribbon-tab-content") &&
+            !target.closest(".ribbon-tabs") &&
+            !target.closest(".word-header") &&
+            !target.closest(".scarlet-context-menu")
           ) {
             boxSelected = false;
             boxFrame.classList.remove("box-selected");
-            window.setTimeout(() => {
-              if (!closed && document.activeElement !== textarea) {
-                textarea.focus({ preventScroll: true });
-              }
-            }, 0);
+            if (target !== textarea && !textarea.contains(target)) {
+              window.setTimeout(() => {
+                if (!closed && document.activeElement !== textarea) {
+                  textarea.focus({ preventScroll: true });
+                }
+              }, 0);
+            }
           }
           return;
         }
 
+        // Ignore clicks on the main viewport scrollbar track itself
+        if (target === this.container && e.clientX > this.container.clientWidth) {
+          return;
+        }
+
         // Only close the red box when the user genuinely clicks OUTSIDE it
-        mousedownInsideBox = false;
         const dxPt = (curLeftPx - initialLeftPx) / pxPerPt;
         const dyPt = -(curTopPx - initialTopPx) / pxPerPt;
         const moved = Math.abs(dxPt) > 0.25 || Math.abs(dyPt) > 0.25;
@@ -1501,18 +1509,10 @@ export class PdfViewer {
         }
       };
 
-      const onDocMouseUp = () => {
-        window.setTimeout(() => {
-          mousedownInsideBox = false;
-        }, 0);
-      };
-
       document.addEventListener("mousedown", onDocMouseDown, true);
-      window.addEventListener("mouseup", onDocMouseUp, true);
 
       const cleanupEditor = () => {
         document.removeEventListener("mousedown", onDocMouseDown, true);
-        window.removeEventListener("mouseup", onDocMouseUp, true);
         for (const el of activeHits) {
           el.style.pointerEvents = "";
         }
@@ -1520,7 +1520,6 @@ export class PdfViewer {
         boxFrame.remove();
         textarea.remove();
         this.activeEdit = null;
-        this.interactingWithRibbon = false;
         this.setRibbonControlsEnabled(false);
       };
 
@@ -1638,9 +1637,7 @@ export class PdfViewer {
 
       this.ribbonGroup.onmousedown = (e) => {
         const t = e.target as HTMLElement;
-        if (t.tagName === "SELECT" || t.tagName === "INPUT") {
-          this.interactingWithRibbon = true;
-        } else {
+        if (t.tagName !== "SELECT" && t.tagName !== "INPUT") {
           e.preventDefault();
         }
       };
@@ -1649,14 +1646,12 @@ export class PdfViewer {
         fontName = fontFamilySel.value;
         rawFontName = fontName;
         dirty = true;
-        this.interactingWithRibbon = false;
         syncStyle();
         textarea.focus();
       };
       fontSizeSel.onchange = () => {
         fontSizePt = Number(fontSizeSel.value) || fontSizePt;
         dirty = true;
-        this.interactingWithRibbon = false;
         syncStyle();
         textarea.focus();
       };
@@ -1686,7 +1681,6 @@ export class PdfViewer {
         syncStyle();
       };
       colorInput.onchange = () => {
-        this.interactingWithRibbon = false;
         textarea.focus();
       };
       btnAlignL.onclick = () => {
@@ -1751,31 +1745,37 @@ export class PdfViewer {
       });
 
       boxFrame.addEventListener("blur", () => {
-        window.setTimeout(() => {
-          if (
-            closed ||
-            this.interactingWithRibbon ||
-            isDraggingBox ||
-            document.activeElement === textarea ||
-            document.activeElement === boxFrame
-          ) {
-            return;
-          }
-          const dxPt = (curLeftPx - initialLeftPx) / pxPerPt;
-          const dyPt = -(curTopPx - initialTopPx) / pxPerPt;
-          const moved = Math.abs(dxPt) > 0.25 || Math.abs(dyPt) > 0.25;
-          if (dirty || moved || textarea.value !== para.text) {
-            void commit();
-          } else {
-            cancel();
-          }
-        }, 120);
+        // Closing is governed explicitly by clicking outside the box, Enter/Escape, or tool switch.
       });
+
+      const findLiveOffsetAtClient = (cx: number, cy: number, isDragEnd = false): number => {
+        const sr = slot.getBoundingClientRect();
+        const fCss = `${isItalic ? "italic " : ""}${isBold ? "700 " : "400 "}${(fontSizePt * pxPerPt).toFixed(2)}px ${this.mapCssFontFamily(fontName)}`;
+        const lPx = parseFloat(textarea.style.lineHeight) || fontSizePt * pxPerPt * 1.15;
+        const vLines =
+          singleLineNoWrap && !textarea.value.includes("\n")
+            ? [{ startIdx: 0, text: textarea.value }]
+            : this.buildVisualLines(textarea.value, curWidthPx, fCss);
+        const relY = cy - (sr.top + curTopPx);
+        const relX = cx - (sr.left + curLeftPx);
+        const row = Math.max(0, Math.min(vLines.length - 1, Math.floor(relY / Math.max(1, lPx))));
+        const vLine = vLines[row];
+        return vLine.startIdx + this.findCharOffsetAtPoint(vLine.text, relX, fCss, isDragEnd);
+      };
+
+      const openedAtMs = Date.now();
 
       textarea.addEventListener("mousedown", (e) => {
         e.stopPropagation();
         boxSelected = false;
         boxFrame.classList.remove("box-selected");
+        // Keep rapid clicks (or post-open carryover clicks) from unexpectedly selecting entire lines/box
+        if (e.detail >= 3 || (e.detail >= 2 && Date.now() - openedAtMs < 500)) {
+          e.preventDefault();
+          const off = findLiveOffsetAtClient(e.clientX, e.clientY, false);
+          textarea.focus({ preventScroll: true });
+          textarea.setSelectionRange(off, off);
+        }
       });
 
       textarea.addEventListener("click", (e) => {
@@ -1784,6 +1784,11 @@ export class PdfViewer {
 
       textarea.addEventListener("dblclick", (e) => {
         e.stopPropagation();
+        if (Date.now() - openedAtMs < 500) {
+          e.preventDefault();
+          const off = findLiveOffsetAtClient(e.clientX, e.clientY, false);
+          textarea.setSelectionRange(off, off);
+        }
       });
 
       textarea.addEventListener("focus", () => {
@@ -1871,27 +1876,8 @@ export class PdfViewer {
       });
 
       textarea.addEventListener("blur", () => {
-        window.setTimeout(() => {
-          if (
-            closed ||
-            this.interactingWithRibbon ||
-            isDraggingBox ||
-            boxSelected ||
-            mousedownInsideBox ||
-            document.activeElement === textarea ||
-            document.activeElement === boxFrame
-          ) {
-            return;
-          }
-          const dxPt = (curLeftPx - initialLeftPx) / pxPerPt;
-          const dyPt = -(curTopPx - initialTopPx) / pxPerPt;
-          const moved = Math.abs(dxPt) > 0.25 || Math.abs(dyPt) > 0.25;
-          if (dirty || moved || textarea.value !== para.text) {
-            void commit();
-          } else {
-            cancel();
-          }
-        }, 120);
+        // Do NOT auto-close on blur; clicking inside the box must keep editing uninterrupted.
+        // Closing occurs explicitly when clicking outside boxFrame, pressing Enter/Esc, or switching tools.
       });
 
       editLayer.append(boxFrame, textarea);
@@ -1907,27 +1893,12 @@ export class PdfViewer {
         applyStyle,
       };
 
-      const slotRect = slot.getBoundingClientRect();
-      const fontCss = `${isItalic ? "italic " : ""}${isBold ? "700 " : "400 "}${(fontSizePt * pxPerPt).toFixed(2)}px ${this.mapCssFontFamily(fontName)}`;
-      const linePx = parseFloat(textarea.style.lineHeight) || fontSizePt * pxPerPt * 1.15;
-      const visualLines = singleLineNoWrap
-        ? [{ startIdx: 0, text: para.text }]
-        : this.buildVisualLines(para.text, curWidthPx, fontCss);
-
-      const findOffsetAtClient = (cx: number, cy: number, isDragEnd = false): number => {
-        const relY = cy - (slotRect.top + curTopPx);
-        const relX = cx - (slotRect.left + curLeftPx);
-        const row = Math.max(0, Math.min(visualLines.length - 1, Math.floor(relY / Math.max(1, linePx))));
-        const vLine = visualLines[row];
-        return vLine.startIdx + this.findCharOffsetAtPoint(vLine.text, relX, fontCss, isDragEnd);
-      };
-
-      const charOffset = findOffsetAtClient(clickEvent.clientX, clickEvent.clientY, false);
+      const charOffset = findLiveOffsetAtClient(clickEvent.clientX, clickEvent.clientY, false);
 
       textarea.focus();
       if (dragStartEvent) {
-        const startOff = findOffsetAtClient(dragStartEvent.clientX, dragStartEvent.clientY, false);
-        const endOff = findOffsetAtClient(clickEvent.clientX, clickEvent.clientY, true);
+        const startOff = findLiveOffsetAtClient(dragStartEvent.clientX, dragStartEvent.clientY, false);
+        const endOff = findLiveOffsetAtClient(clickEvent.clientX, clickEvent.clientY, true);
         textarea.setSelectionRange(Math.min(startOff, endOff), Math.max(startOff, endOff));
       } else if (selectAll) {
         textarea.select();
