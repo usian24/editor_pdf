@@ -373,20 +373,20 @@ export class SidebarPanel {
 
   private buildThumbnails(tab: TabSession): void {
     const frag = document.createDocumentFragment();
-    let dragFromIdx: number | null = null;
+    let suppressClickUntil = 0;
 
     for (const page of tab.doc.pages) {
       const card = document.createElement("div");
       card.className = "thumb-card";
       card.dataset.pageIndex = String(page.index);
-      card.draggable = true;
-      card.title = "Clic para ir · Ctrl+C / Ctrl+V para copiar y pegar · Clic derecho para opciones";
+      card.title = "Arrastra arriba o abajo para reordenar · Clic para ir · Clic derecho para opciones";
       if (page.index === tab.currentPage) card.classList.add("active");
 
       const wrap = document.createElement("div");
       wrap.className = "thumb-img-wrap";
       const img = document.createElement("img");
       img.alt = `Miniatura ${page.index + 1}`;
+      img.draggable = false;
       wrap.appendChild(img);
 
       const label = document.createElement("span");
@@ -394,6 +394,7 @@ export class SidebarPanel {
       label.textContent = `Página ${page.index + 1}`;
 
       card.addEventListener("click", () => {
+        if (Date.now() < suppressClickUntil) return;
         this.contentEl.focus({ preventScroll: true });
         this.actions.onJumpToPage(page.index);
       });
@@ -406,40 +407,149 @@ export class SidebarPanel {
         this.openContextMenu(e.clientX, e.clientY, tab, page.index);
       });
 
-      card.addEventListener("dragstart", () => {
-        dragFromIdx = page.index;
-      });
+      // Pointer-based drag & drop reordering (works reliably in WebView2 even with Tauri native file drop enabled)
+      card.addEventListener("mousedown", (e) => {
+        if (e.button !== 0 || tab.doc.pageCount <= 1) return;
+        this.closeContextMenu();
+        const startX = e.clientX;
+        const startY = e.clientY;
+        const cardRect = card.getBoundingClientRect();
+        const offsetX = Math.min(85, Math.max(20, e.clientX - cardRect.left));
+        const offsetY = Math.min(60, Math.max(16, e.clientY - cardRect.top));
+        let dragging = false;
+        let ghost: HTMLElement | null = null;
+        let dropLine: HTMLElement | null = null;
+        let rawInsertIdx = page.index;
+        let lastClientY = e.clientY;
+        let scrollTimer: number | null = null;
 
-      card.addEventListener("dragover", (e) => {
-        e.preventDefault();
-        card.classList.add("drag-over");
-      });
+        const updateDropPosition = (clientY: number) => {
+          lastClientY = clientY;
+          const cards = Array.from(this.contentEl.querySelectorAll<HTMLElement>(".thumb-card"));
+          if (cards.length === 0) return;
 
-      card.addEventListener("dragleave", () => {
-        card.classList.remove("drag-over");
-      });
-
-      card.addEventListener("drop", async (e) => {
-        e.preventDefault();
-        card.classList.remove("drag-over");
-        if (dragFromIdx === null || dragFromIdx === page.index) return;
-        const from = dragFromIdx;
-        dragFromIdx = null;
-        try {
-          const updated = await reorderPages(tab.doc.docId, from, page.index);
-          store.update((draft) => {
-            const target = draft.tabs.find((t) => t.doc.docId === tab.doc.docId);
-            if (target) {
-              target.doc = updated;
-              target.dirty = true;
-              target.currentPage = page.index;
+          let nextIdx = cards.length;
+          for (let i = 0; i < cards.length; i++) {
+            const r = cards[i].getBoundingClientRect();
+            const mid = (r.top + r.bottom) * 0.5;
+            if (clientY < mid) {
+              nextIdx = i;
+              break;
             }
-          });
-          const active = store.getActiveTab();
-          if (active) this.actions.onDocUpdated(active, page.index);
-        } catch (err) {
-          console.error("Reorder error:", err);
-        }
+          }
+          rawInsertIdx = nextIdx;
+
+          if (!dropLine) {
+            dropLine = document.createElement("div");
+            dropLine.className = "thumb-drop-line";
+          }
+
+          const sameSpot = rawInsertIdx === page.index || rawInsertIdx === page.index + 1;
+          dropLine.style.opacity = sameSpot ? "0.25" : "1";
+
+          if (rawInsertIdx < cards.length) {
+            this.contentEl.insertBefore(dropLine, cards[rawInsertIdx]);
+          } else {
+            const addBtn = this.contentEl.querySelector(".thumb-add-card");
+            if (addBtn) {
+              this.contentEl.insertBefore(dropLine, addBtn);
+            } else {
+              this.contentEl.appendChild(dropLine);
+            }
+          }
+        };
+
+        const stepAutoScroll = () => {
+          if (!dragging) return;
+          const boxRect = this.contentEl.getBoundingClientRect();
+          const zone = 38;
+          if (lastClientY < boxRect.top + zone) {
+            this.contentEl.scrollTop -= 9;
+            updateDropPosition(lastClientY);
+          } else if (lastClientY > boxRect.bottom - zone) {
+            this.contentEl.scrollTop += 9;
+            updateDropPosition(lastClientY);
+          }
+          scrollTimer = window.requestAnimationFrame(stepAutoScroll);
+        };
+
+        const cleanupDrag = () => {
+          window.removeEventListener("mousemove", onMove);
+          window.removeEventListener("mouseup", onUp);
+          window.removeEventListener("blur", cleanupDrag);
+          if (scrollTimer !== null) {
+            window.cancelAnimationFrame(scrollTimer);
+            scrollTimer = null;
+          }
+          card.classList.remove("dragging-source");
+          ghost?.remove();
+          ghost = null;
+          dropLine?.remove();
+          dropLine = null;
+          document.body.style.cursor = "";
+        };
+
+        const onMove = (me: MouseEvent) => {
+          if (!dragging) {
+            if (Math.hypot(me.clientX - startX, me.clientY - startY) < 6) return;
+            dragging = true;
+            suppressClickUntil = Date.now() + 260;
+            card.classList.add("dragging-source");
+            document.body.style.cursor = "grabbing";
+
+            ghost = document.createElement("div");
+            ghost.className = "thumb-drag-ghost";
+            const ghostWrap = wrap.cloneNode(true) as HTMLElement;
+            const ghostLabel = document.createElement("span");
+            ghostLabel.className = "thumb-label";
+            ghostLabel.textContent = `Mover Página ${page.index + 1}`;
+            ghost.append(ghostWrap, ghostLabel);
+            document.body.appendChild(ghost);
+            scrollTimer = window.requestAnimationFrame(stepAutoScroll);
+          }
+          if (ghost) {
+            ghost.style.left = `${(me.clientX - offsetX).toFixed(1)}px`;
+            ghost.style.top = `${(me.clientY - offsetY).toFixed(1)}px`;
+          }
+          updateDropPosition(me.clientY);
+        };
+
+        const onUp = async () => {
+          const didDrag = dragging;
+          const insertSlot = rawInsertIdx;
+          cleanupDrag();
+          if (!didDrag) return;
+          if (insertSlot === page.index || insertSlot === page.index + 1) return;
+
+          const toIndex = insertSlot > page.index ? insertSlot - 1 : insertSlot;
+          try {
+            const updated = await reorderPages(tab.doc.docId, page.index, toIndex);
+            store.update((draft) => {
+              const target = draft.tabs.find((t) => t.doc.docId === tab.doc.docId);
+              if (target) {
+                target.doc = updated;
+                target.dirty = true;
+                target.currentPage = toIndex;
+              }
+              draft.statusMessage = `Página ${page.index + 1} movida a página ${toIndex + 1} (Ctrl+Z para deshacer)`;
+            });
+            // Force fresh thumbnail sync after page order change
+            for (const url of this.thumbUrls.values()) {
+              URL.revokeObjectURL(url);
+            }
+            this.thumbUrls.clear();
+            this.lastKey = "";
+            const active = store.getActiveTab();
+            if (active) this.actions.onDocUpdated(active, toIndex);
+            this.actions.onToast(`Página movida a Página ${toIndex + 1}`);
+          } catch (err) {
+            this.actions.onToast(`Error al reordenar página: ${String(err)}`);
+          }
+        };
+
+        window.addEventListener("mousemove", onMove);
+        window.addEventListener("mouseup", onUp);
+        window.addEventListener("blur", cleanupDrag);
       });
 
       card.append(wrap, label);

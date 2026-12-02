@@ -191,6 +191,7 @@ export class PdfViewer {
     } else if (this.activeRevision !== tab.doc.revision) {
       // In-place page refresh: NEVER wipe DOM or show blank page!
       this.activeRevision = tab.doc.revision;
+      this.lastRenderedToolMode = null;
       this.refreshInPlaceAfterEdit(tab, effectiveZoom);
     } else if (Math.abs(effectiveZoom - this.lastZoom) > 0.002) {
       this.lastZoom = effectiveZoom;
@@ -736,46 +737,70 @@ export class PdfViewer {
         const startX = e.clientX;
         const startY = e.clientY;
         let didDrag = false;
-        let preview: HTMLElement | null = null;
+        const previewRects: HTMLElement[] = [];
         const slotRect = slot.getBoundingClientRect();
         const slotH = Math.max(1, slotRect.height);
-        const relStartNormY = (startY - slotRect.top) / slotH;
         const lines = para.lineNormRects.length > 0 ? para.lineNormRects : [para.normBounds];
-        let bestLine = lines[0];
-        let bestDist = Infinity;
-        for (const lr of lines) {
-          const mid = (lr.top + lr.bottom) * 0.5;
-          const d = Math.abs(relStartNormY - mid);
-          if (d < bestDist) {
-            bestDist = d;
-            bestLine = lr;
+
+        const lineIndexAtClientY = (cy: number): number => {
+          const normY = (cy - slotRect.top) / slotH;
+          let bestIdx = 0;
+          let bestDist = Infinity;
+          for (let i = 0; i < lines.length; i++) {
+            const lr = lines[i];
+            if (normY >= lr.top && normY <= lr.bottom) return i;
+            const mid = (lr.top + lr.bottom) * 0.5;
+            const d = Math.abs(normY - mid);
+            if (d < bestDist) {
+              bestDist = d;
+              bestIdx = i;
+            }
           }
-        }
-        const rowTop = bestLine.top * slotH;
-        const rowH = Math.max(8, (bestLine.bottom - bestLine.top) * slotH);
+          return bestIdx;
+        };
+
+        const startLineIdx = lineIndexAtClientY(startY);
+
+        const clearPreviews = () => {
+          while (previewRects.length > 0) {
+            previewRects.pop()?.remove();
+          }
+        };
 
         const onMove = (me: MouseEvent) => {
           if (!didDrag && Math.hypot(me.clientX - startX, me.clientY - startY) < 4) return;
-          if (!didDrag) {
-            didDrag = true;
-            preview = document.createElement("div");
-            preview.className = "edit-drag-preview";
-            editLayer.appendChild(preview);
+          didDrag = true;
+          clearPreviews();
+
+          const curLineIdx = lineIndexAtClientY(me.clientY);
+          const minL = Math.min(startLineIdx, curLineIdx);
+          const maxL = Math.max(startLineIdx, curLineIdx);
+          const forward = curLineIdx > startLineIdx || (curLineIdx === startLineIdx && me.clientX >= startX);
+          const firstPtX = (forward ? startX : me.clientX) - slotRect.left;
+          const lastPtX = (forward ? me.clientX : startX) - slotRect.left;
+          const slotW = Math.max(1, slotRect.width);
+
+          for (let li = minL; li <= maxL; li++) {
+            const lr = lines[li];
+            const lrLeft = lr.left * slotW;
+            const lrRight = lr.right * slotW;
+            const segLeft = li === minL ? Math.max(lrLeft, Math.min(lrRight, firstPtX)) : lrLeft;
+            const segRight = li === maxL ? Math.max(lrLeft, Math.min(lrRight, lastPtX)) : lrRight;
+            const box = document.createElement("div");
+            box.className = "edit-drag-preview";
+            box.style.left = `${Math.min(segLeft, segRight).toFixed(1)}px`;
+            box.style.top = `${(lr.top * slotH).toFixed(1)}px`;
+            box.style.width = `${Math.max(4, Math.abs(segRight - segLeft)).toFixed(1)}px`;
+            box.style.height = `${Math.max(8, (lr.bottom - lr.top) * slotH).toFixed(1)}px`;
+            editLayer.appendChild(box);
+            previewRects.push(box);
           }
-          if (!preview) return;
-          const x1 = Math.min(startX, me.clientX) - slotRect.left;
-          const x2 = Math.max(startX, me.clientX) - slotRect.left;
-          preview.style.left = `${x1.toFixed(1)}px`;
-          preview.style.top = `${rowTop.toFixed(1)}px`;
-          preview.style.width = `${Math.max(4, x2 - x1).toFixed(1)}px`;
-          preview.style.height = `${rowH.toFixed(1)}px`;
         };
 
         const onUp = (me: MouseEvent) => {
           window.removeEventListener("mousemove", onMove);
           window.removeEventListener("mouseup", onUp);
-          preview?.remove();
-          preview = null;
+          clearPreviews();
           if (didDrag) {
             justDraggedAt = Date.now();
             void this.openInlineEditor(
@@ -987,9 +1012,9 @@ export class PdfViewer {
     ) {
       const ta = this.activeEdit.textarea;
       const slotRect = slot.getBoundingClientRect();
-      const taLeft = parseFloat(ta.style.left || String(initialLeftPx));
-      const taTop = parseFloat(ta.style.top || String(initialTopPx));
-      const taW = parseFloat(ta.style.width || "0");
+      const taLeft = Number(ta.dataset.textLeftPx ?? parseFloat(ta.style.left || String(initialLeftPx)));
+      const taTop = Number(ta.dataset.textTopPx ?? parseFloat(ta.style.top || String(initialTopPx)));
+      const taW = Number(ta.dataset.textWidthPx ?? parseFloat(ta.style.width || "0"));
       const fontCss = `${ta.style.fontStyle} ${ta.style.fontWeight} ${ta.style.fontSize} ${ta.style.fontFamily}`;
       const linePx = parseFloat(ta.style.lineHeight) || parseFloat(ta.style.fontSize || "14") * 1.15;
       const vLines = ta.style.whiteSpace === "pre"
@@ -1161,6 +1186,9 @@ export class PdfViewer {
         btnAlignR.classList.toggle("active", align === "right");
       };
 
+      const PAD_X = 5;
+      const PAD_Y = 4;
+
       const measureMaxLinePx = (): number => {
         const ctx = this.measureCanvas.getContext("2d");
         if (!ctx) return curWidthPx;
@@ -1170,15 +1198,15 @@ export class PdfViewer {
         for (const ln of textarea.value.split("\n")) {
           maxW = Math.max(maxW, ctx.measureText(ln || " ").width);
         }
-        return maxW + 10;
+        return maxW + 14;
       };
 
       const syncStyle = () => {
         const fontPx = fontSizePt * pxPerPt;
         const singleTight = isSingleLine && !textarea.value.includes("\n") && !widthManuallyResized;
         const effectiveLinePt = singleTight ? fontSizePt * 1.06 : fontSizePt * lineHeightRatio;
-        textarea.style.left = `${curLeftPx.toFixed(1)}px`;
-        textarea.style.top = `${curTopPx.toFixed(1)}px`;
+        textarea.style.left = `${(curLeftPx - PAD_X).toFixed(1)}px`;
+        textarea.style.top = `${(curTopPx - PAD_Y).toFixed(1)}px`;
         textarea.style.fontSize = `${fontPx.toFixed(2)}px`;
         textarea.style.lineHeight = `${(effectiveLinePt * pxPerPt).toFixed(2)}px`;
         textarea.style.fontFamily = this.mapCssFontFamily(fontName);
@@ -1191,24 +1219,30 @@ export class PdfViewer {
         if (!widthManuallyResized && isSingleLine && !textarea.value.includes("\n") && align === "left") {
           const origSpanPx =
             !dirty && textarea.value === para.text
-              ? (para.boundsPt.right - para.boundsPt.left) * pxPerPt + 4
+              ? (para.boundsPt.right - para.boundsPt.left) * pxPerPt + 6
               : 0;
           curWidthPx = Math.max(28, measureMaxLinePx(), origSpanPx);
         } else if (!widthManuallyResized) {
           curWidthPx = Math.max(48, wrapWidthPt * pxPerPt);
         }
 
-        textarea.style.width = `${curWidthPx.toFixed(1)}px`;
+        const totalW = curWidthPx + PAD_X * 2;
+        textarea.style.width = `${totalW.toFixed(1)}px`;
         textarea.style.height = "1px";
-        const boxH = singleTight
+        const contentH = singleTight
           ? Math.max(fontPx * 1.08, (para.boundsPt.top - para.boundsPt.bottom) * pxPerPt * (fontSizePt / Math.max(1, para.fontSizePt)) + 2)
-          : Math.max(textarea.scrollHeight, fontPx * 1.08);
-        textarea.style.height = `${boxH.toFixed(1)}px`;
+          : Math.max(textarea.scrollHeight - PAD_Y * 2, fontPx * 1.08);
+        const totalH = contentH + PAD_Y * 2;
+        textarea.style.height = `${totalH.toFixed(1)}px`;
 
-        boxFrame.style.left = `${curLeftPx.toFixed(1)}px`;
-        boxFrame.style.top = `${curTopPx.toFixed(1)}px`;
-        boxFrame.style.width = `${curWidthPx.toFixed(1)}px`;
-        boxFrame.style.height = `${boxH.toFixed(1)}px`;
+        textarea.dataset.textLeftPx = curLeftPx.toFixed(1);
+        textarea.dataset.textTopPx = curTopPx.toFixed(1);
+        textarea.dataset.textWidthPx = curWidthPx.toFixed(1);
+
+        boxFrame.style.left = `${(curLeftPx - PAD_X).toFixed(1)}px`;
+        boxFrame.style.top = `${(curTopPx - PAD_Y).toFixed(1)}px`;
+        boxFrame.style.width = `${totalW.toFixed(1)}px`;
+        boxFrame.style.height = `${totalH.toFixed(1)}px`;
         syncRibbonUI();
       };
 
@@ -1225,8 +1259,11 @@ export class PdfViewer {
           const startY = e.clientY;
           const startLeft = curLeftPx;
           const startTop = curTopPx;
-          const startW = Math.max(24, boxFrame.offsetWidth || curWidthPx);
-          const startH = Math.max(14, boxFrame.offsetHeight || fontSizePt * pxPerPt);
+          const startW = Math.max(24, curWidthPx);
+          const startH = Math.max(
+            14,
+            boxFrame.offsetHeight ? boxFrame.offsetHeight - PAD_Y * 2 : fontSizePt * pxPerPt
+          );
           const startFontPt = fontSizePt;
           const startWrapPt = wrapWidthPt;
 
@@ -1275,7 +1312,7 @@ export class PdfViewer {
           isDraggingBox = true;
           const startX = e.clientX;
           const startLeft = curLeftPx;
-          const startW = Math.max(28, boxFrame.offsetWidth || curWidthPx);
+          const startW = Math.max(28, curWidthPx);
 
           const onMove = (me: MouseEvent) => {
             const mx = me.clientX - startX;
@@ -1568,9 +1605,18 @@ export class PdfViewer {
         }, 120);
       });
 
-      textarea.addEventListener("mousedown", () => {
+      textarea.addEventListener("mousedown", (e) => {
+        e.stopPropagation();
         boxSelected = false;
         boxFrame.classList.remove("box-selected");
+      });
+
+      textarea.addEventListener("click", (e) => {
+        e.stopPropagation();
+      });
+
+      textarea.addEventListener("dblclick", (e) => {
+        e.stopPropagation();
       });
 
       textarea.addEventListener("focus", () => {
