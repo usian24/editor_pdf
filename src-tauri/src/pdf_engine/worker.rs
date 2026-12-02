@@ -1,9 +1,9 @@
 use crate::pdf_engine::annotations::{
     add_ink_stroke_on_doc, add_markup_annotation_on_doc, add_shape_on_doc,
     add_sticky_note_on_doc, delete_annotation_on_doc, delete_page_object_on_doc,
-    insert_image_file_on_doc, insert_image_on_doc, list_annotations_on_page,
-    list_page_images_on_page, remove_image_white_bg_on_doc, set_image_z_order_on_doc,
-    update_image_transform_on_doc, update_sticky_note_on_doc,
+    extract_image_rgba_frame, insert_image_file_on_doc, insert_image_on_doc,
+    list_annotations_on_page, list_page_images_on_page, remove_image_white_bg_on_doc,
+    set_image_z_order_on_doc, update_image_transform_on_doc, update_sticky_note_on_doc,
 };
 use crate::pdf_engine::cache::{RenderCache, RenderCacheKey};
 use crate::pdf_engine::recovery;
@@ -31,9 +31,10 @@ struct OpenDoc {
     path: String,
     password: Option<&'static str>,
     revision: u64,
+    next_revision: u64,
     doc: PdfDocument<'static>,
-    undo_stack: Vec<Vec<u8>>,
-    redo_stack: Vec<Vec<u8>>,
+    undo_stack: Vec<(u64, Vec<u8>)>,
+    redo_stack: Vec<(u64, Vec<u8>)>,
 }
 
 enum WorkerCmd {
@@ -223,6 +224,12 @@ enum WorkerCmd {
         doc_id: String,
         page_index: u32,
         reply: oneshot::Sender<Result<Vec<PageImageDto>, PdfError>>,
+    },
+    RenderImageBitmap {
+        doc_id: String,
+        page_index: u32,
+        object_index: u32,
+        reply: oneshot::Sender<Result<Vec<u8>, PdfError>>,
     },
     UpdateImageTransform {
         doc_id: String,
@@ -642,6 +649,20 @@ impl PdfEngineHandle {
                             reply,
                         } => {
                             let res = handle_list_page_images(&docs, &doc_id, page_index);
+                            let _ = reply.send(res);
+                        }
+                        WorkerCmd::RenderImageBitmap {
+                            doc_id,
+                            page_index,
+                            object_index,
+                            reply,
+                        } => {
+                            let res = docs
+                                .get(&doc_id)
+                                .ok_or_else(|| PdfError::DocumentNotFound(doc_id.clone()))
+                                .and_then(|open| {
+                                    extract_image_rgba_frame(&open.doc, page_index, object_index)
+                                });
                             let _ = reply.send(res);
                         }
                         WorkerCmd::UpdateImageTransform {
@@ -1163,6 +1184,21 @@ impl PdfEngineHandle {
         .await
     }
 
+    pub async fn render_image_bitmap(
+        &self,
+        doc_id: String,
+        page_index: u32,
+        object_index: u32,
+    ) -> Result<Vec<u8>, PdfError> {
+        self.call(|reply| WorkerCmd::RenderImageBitmap {
+            doc_id,
+            page_index,
+            object_index,
+            reply,
+        })
+        .await
+    }
+
     pub async fn update_image_transform(
         &self,
         doc_id: String,
@@ -1248,7 +1284,9 @@ fn reply_init_error(cmd: WorkerCmd, msg: &str) {
         WorkerCmd::SaveDocument { reply, .. } => {
             let _ = reply.send(Err(err));
         }
-        WorkerCmd::RenderPage { reply, .. } | WorkerCmd::RenderPageExcluding { reply, .. } => {
+        WorkerCmd::RenderPage { reply, .. }
+        | WorkerCmd::RenderPageExcluding { reply, .. }
+        | WorkerCmd::RenderImageBitmap { reply, .. } => {
             let _ = reply.send(Err(err));
         }
         WorkerCmd::GetPageTextLayout { reply, .. } => {
@@ -1427,9 +1465,15 @@ fn build_doc_info(doc_id: &str, open: &OpenDoc) -> DocumentInfo {
     }
 }
 
+fn bump_revision(open: &mut OpenDoc) {
+    open.next_revision = open.next_revision.max(open.revision + 1);
+    open.revision = open.next_revision;
+    open.next_revision += 1;
+}
+
 fn push_undo_snapshot(open: &mut OpenDoc) {
     if let Ok(bytes) = open.doc.save_to_bytes() {
-        open.undo_stack.push(bytes);
+        open.undo_stack.push((open.revision, bytes));
         if open.undo_stack.len() > 25 {
             open.undo_stack.remove(0);
         }
@@ -1454,6 +1498,7 @@ fn handle_open(
         path,
         password: leaked_pw,
         revision: 1,
+        next_revision: 2,
         doc,
         undo_stack: Vec::new(),
         redo_stack: Vec::new(),
@@ -1470,7 +1515,7 @@ fn handle_save(
     doc_id: &str,
     target_path: Option<String>,
 ) -> Result<DocumentInfo, PdfError> {
-    let (old_path, final_dest, tmp_path, pass, next_rev, undo_stack, redo_stack) = {
+    let (old_path, final_dest, tmp_path, pass, next_rev, next_gen, undo_stack, redo_stack) = {
         let open = docs
             .get_mut(doc_id)
             .ok_or_else(|| PdfError::DocumentNotFound(doc_id.to_string()))?;
@@ -1480,12 +1525,14 @@ fn handle_save(
         open.doc
             .save_to_file(&tmp)
             .map_err(|e| PdfError::Pdfium(format!("{e:?}")))?;
+        let rev = open.next_revision.max(open.revision + 1);
         (
             orig,
             dest,
             tmp,
             open.password,
-            open.revision + 1,
+            rev,
+            rev + 1,
             std::mem::take(&mut open.undo_stack),
             std::mem::take(&mut open.redo_stack),
         )
@@ -1509,6 +1556,7 @@ fn handle_save(
         path: final_dest,
         password: pass,
         revision: next_rev,
+        next_revision: next_gen,
         doc: reopened,
         undo_stack,
         redo_stack,
@@ -1552,10 +1600,12 @@ fn handle_open_recovery(
         .map_err(|e| PdfError::OpenFailed(format!("{e:?}")))?;
 
     let doc_id = Uuid::new_v4().to_string();
+    let rev = entry.revision.max(1);
     let open = OpenDoc {
         path: entry.original_path,
         password: None,
-        revision: entry.revision.max(1),
+        revision: rev,
+        next_revision: rev + 1,
         doc,
         undo_stack: Vec::new(),
         redo_stack: Vec::new(),
@@ -1809,8 +1859,8 @@ fn handle_rotate(
         page.set_rotation(rot);
     }
 
-    open.revision += 1;
-    cache.invalidate_doc(doc_id);
+    bump_revision(open);
+    let _ = cache;
     Ok(build_doc_info(doc_id, open))
 }
 
@@ -1846,8 +1896,8 @@ fn handle_delete(
             .map_err(|e| PdfError::Pdfium(format!("{e:?}")))?;
     }
 
-    open.revision += 1;
-    cache.invalidate_doc(doc_id);
+    bump_revision(open);
+    let _ = cache;
     Ok(build_doc_info(doc_id, open))
 }
 
@@ -1874,8 +1924,8 @@ fn handle_insert_blank(
         )
         .map_err(|e| PdfError::Pdfium(format!("{e:?}")))?;
 
-    open.revision += 1;
-    cache.invalidate_doc(doc_id);
+    bump_revision(open);
+    let _ = cache;
     Ok(build_doc_info(doc_id, open))
 }
 
@@ -1916,8 +1966,8 @@ fn handle_reorder(
             .copy_page_from_document(&temp_doc, 0, to_index as u16)
             .map_err(|e| PdfError::Pdfium(format!("{e:?}")))?;
 
-        open.revision += 1;
-        cache.invalidate_doc(doc_id);
+        bump_revision(open);
+        let _ = cache;
     }
 
     Ok(build_doc_info(doc_id, open))
@@ -2016,8 +2066,8 @@ fn handle_duplicate_page(
         .copy_page_from_document(&mut temp_doc, 0, dest)
         .map_err(|e| PdfError::Pdfium(format!("{e:?}")))?;
 
-    target_open.revision += 1;
-    cache.invalidate_doc(target_doc_id);
+    bump_revision(target_open);
+    let _ = cache;
     Ok(build_doc_info(target_doc_id, target_open))
 }
 
@@ -2060,8 +2110,8 @@ fn handle_append_pdf(
         }
     }
 
-    open.revision += 1;
-    cache.invalidate_doc(doc_id);
+    bump_revision(open);
+    let _ = cache;
     Ok(build_doc_info(doc_id, open))
 }
 
@@ -2096,8 +2146,8 @@ fn handle_apply_paragraph_edit(
 
     push_undo_snapshot(open);
     apply_paragraph_edit_on_doc(&mut open.doc, page_index, edit)?;
-    open.revision += 1;
-    cache.invalidate_doc(doc_id);
+    bump_revision(open);
+    let _ = cache;
     Ok(build_doc_info(doc_id, open))
 }
 
@@ -2123,8 +2173,8 @@ fn handle_apply_redactions(
         apply_redactions_on_page(&mut page, areas)?;
     }
 
-    open.revision += 1;
-    cache.invalidate_doc(doc_id);
+    bump_revision(open);
+    let _ = cache;
     Ok(build_doc_info(doc_id, open))
 }
 
@@ -2141,8 +2191,8 @@ fn handle_add_text_box(
 
     push_undo_snapshot(open);
     add_text_box_on_doc(&mut open.doc, page_index, req)?;
-    open.revision += 1;
-    cache.invalidate_doc(doc_id);
+    bump_revision(open);
+    let _ = cache;
     Ok(build_doc_info(doc_id, open))
 }
 
@@ -2159,8 +2209,8 @@ fn handle_move_paragraph(
 
     push_undo_snapshot(open);
     move_paragraph_on_doc(&mut open.doc, page_index, req)?;
-    open.revision += 1;
-    cache.invalidate_doc(doc_id);
+    bump_revision(open);
+    let _ = cache;
     Ok(build_doc_info(doc_id, open))
 }
 
@@ -2174,13 +2224,13 @@ fn handle_undo(
         .get_mut(doc_id)
         .ok_or_else(|| PdfError::DocumentNotFound(doc_id.to_string()))?;
 
-    let prev_bytes = open
+    let (prev_rev, prev_bytes) = open
         .undo_stack
         .pop()
         .ok_or_else(|| PdfError::Pdfium("No hay cambios para deshacer".to_string()))?;
 
     if let Ok(curr_bytes) = open.doc.save_to_bytes() {
-        open.redo_stack.push(curr_bytes);
+        open.redo_stack.push((open.revision, curr_bytes));
     }
 
     let restored = pdfium
@@ -2188,8 +2238,8 @@ fn handle_undo(
         .map_err(|e| PdfError::OpenFailed(format!("{e:?}")))?;
 
     open.doc = restored;
-    open.revision += 1;
-    cache.invalidate_doc(doc_id);
+    open.revision = prev_rev;
+    let _ = cache;
     Ok(build_doc_info(doc_id, open))
 }
 
@@ -2203,13 +2253,13 @@ fn handle_redo(
         .get_mut(doc_id)
         .ok_or_else(|| PdfError::DocumentNotFound(doc_id.to_string()))?;
 
-    let next_bytes = open
+    let (next_rev, next_bytes) = open
         .redo_stack
         .pop()
         .ok_or_else(|| PdfError::Pdfium("No hay cambios para rehacer".to_string()))?;
 
     if let Ok(curr_bytes) = open.doc.save_to_bytes() {
-        open.undo_stack.push(curr_bytes);
+        open.undo_stack.push((open.revision, curr_bytes));
     }
 
     let restored = pdfium
@@ -2217,8 +2267,8 @@ fn handle_redo(
         .map_err(|e| PdfError::OpenFailed(format!("{e:?}")))?;
 
     open.doc = restored;
-    open.revision += 1;
-    cache.invalidate_doc(doc_id);
+    open.revision = next_rev;
+    let _ = cache;
     Ok(build_doc_info(doc_id, open))
 }
 
@@ -2235,14 +2285,14 @@ fn mutate_with_undo(
     let prev_bytes = open.doc.save_to_bytes().ok();
     op(&mut open.doc)?;
     if let Some(bytes) = prev_bytes {
-        open.undo_stack.push(bytes);
+        open.undo_stack.push((open.revision, bytes));
         if open.undo_stack.len() > 25 {
             open.undo_stack.remove(0);
         }
         open.redo_stack.clear();
     }
-    open.revision += 1;
-    cache.invalidate_doc(doc_id);
+    bump_revision(open);
+    let _ = cache;
     Ok(build_doc_info(doc_id, open))
 }
 
@@ -2322,6 +2372,7 @@ mod tests {
                     path: "doc1.pdf".to_string(),
                     password: None,
                     revision: 1,
+                    next_revision: 2,
                     doc,
                     undo_stack: Vec::new(),
                     redo_stack: Vec::new(),

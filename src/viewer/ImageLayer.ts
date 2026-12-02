@@ -2,6 +2,8 @@ import {
   deletePageObject,
   listPageImages,
   removeImageWhiteBg,
+  renderPageExcludingFrame,
+  renderPageImageBitmap,
   setImageZOrder,
   updateImageTransform,
   type DocumentInfo,
@@ -15,6 +17,7 @@ interface ActiveImageSelection {
   image: PageImageDto;
   slot: HTMLElement;
   frameEl: HTMLElement;
+  restoreCanvas?: () => void;
 }
 
 export type ImageMutatedCallback = (updated: DocumentInfo, pageIndex: number, msg: string) => void;
@@ -45,7 +48,7 @@ export class ImageLayerController {
     this.cache.delete(pageIndex);
     this.pageKeys.delete(pageIndex);
     if (this.active && this.active.pageIndex === pageIndex) {
-      this.clearSelection();
+      this.clearSelection(false);
     }
   }
 
@@ -83,8 +86,13 @@ export class ImageLayerController {
     }
   }
 
-  public clearSelection(): void {
+  public clearSelection(restoreCanvas = true): void {
     if (!this.active) return;
+    if (restoreCanvas) {
+      this.active.restoreCanvas?.();
+    }
+    const layer = this.active.slot.querySelector<HTMLElement>(".pdf-image-layer");
+    layer?.querySelectorAll(".image-drag-origin-mask").forEach((el) => el.remove());
     this.active.frameEl.remove();
     this.active = null;
   }
@@ -230,27 +238,37 @@ export class ImageLayerController {
     dragBody.title = "Arrastra para mover · Clic derecho para opciones · Supr para eliminar";
     frame.appendChild(dragBody);
 
-    // Ghost canvas snapshot for crisp 0ms visual feedback during drag/resize
+    // Transparent RGBA drag ghost + background-preserving canvas exclusion (zero white boxes over tables)
     let ghostCanvas: HTMLCanvasElement | null = null;
-    let originMask: HTMLElement | null = null;
+    let preDragSnapshot: ImageData | null = null;
+    let ghostRequested = false;
+    let committed = false;
+
+    const restorePreDragCanvas = () => {
+      if (!preDragSnapshot) return;
+      const pc = slot.querySelector<HTMLCanvasElement>(".pdf-page-canvas");
+      if (pc && pc.width === preDragSnapshot.width && pc.height === preDragSnapshot.height) {
+        pc.getContext("2d")?.putImageData(preDragSnapshot, 0, 0);
+      }
+      preDragSnapshot = null;
+    };
 
     const ensureDragGhost = () => {
       if (ghostCanvas) return;
       const pageCanvas = slot.querySelector<HTMLCanvasElement>(".pdf-page-canvas");
       if (pageCanvas && pageCanvas.width > 0 && pageCanvas.height > 0) {
+        try {
+          preDragSnapshot =
+            pageCanvas.getContext("2d")?.getImageData(0, 0, pageCanvas.width, pageCanvas.height) ??
+            null;
+        } catch {
+          preDragSnapshot = null;
+        }
+
         const sx = Math.max(0, Math.round(img.normBounds.left * pageCanvas.width));
         const sy = Math.max(0, Math.round(img.normBounds.top * pageCanvas.height));
         const sw = Math.max(4, Math.round((img.normBounds.right - img.normBounds.left) * pageCanvas.width));
         const sh = Math.max(4, Math.round((img.normBounds.bottom - img.normBounds.top) * pageCanvas.height));
-
-        const mask = document.createElement("div");
-        mask.className = "image-drag-origin-mask";
-        mask.style.left = `${origLeft}px`;
-        mask.style.top = `${origTop}px`;
-        mask.style.width = `${origW}px`;
-        mask.style.height = `${origH}px`;
-        layer.appendChild(mask);
-        originMask = mask;
 
         const c = document.createElement("canvas");
         c.width = sw;
@@ -260,14 +278,56 @@ export class ImageLayerController {
         ctx?.drawImage(pageCanvas, sx, sy, sw, sh, 0, 0, sw, sh);
         dragBody.appendChild(c);
         ghostCanvas = c;
+
+        if (!ghostRequested) {
+          ghostRequested = true;
+          const reqWidth = pageCanvas.width;
+          void renderPageImageBitmap(tab.doc.docId, pageIndex, img.objectIndex)
+            .then((imgFrame) => {
+              if (committed || ghostCanvas !== c) return;
+              c.width = imgFrame.width;
+              c.height = imgFrame.height;
+              c.getContext("2d")?.putImageData(
+                new ImageData(
+                  new Uint8ClampedArray(imgFrame.rgba),
+                  imgFrame.width,
+                  imgFrame.height
+                ),
+                0,
+                0
+              );
+            })
+            .catch(() => undefined);
+
+          void renderPageExcludingFrame(tab.doc.docId, pageIndex, reqWidth, [img.objectIndex])
+            .then((cleanFrame) => {
+              if (committed || ghostCanvas !== c) return;
+              const pc = slot.querySelector<HTMLCanvasElement>(".pdf-page-canvas");
+              if (pc && pc.width === cleanFrame.width && pc.height === cleanFrame.height) {
+                pc.getContext("2d")?.putImageData(
+                  new ImageData(
+                    new Uint8ClampedArray(cleanFrame.rgba),
+                    cleanFrame.width,
+                    cleanFrame.height
+                  ),
+                  0,
+                  0
+                );
+              }
+            })
+            .catch(() => undefined);
+        }
       }
     };
 
-    const cleanupGhost = () => {
+    const cleanupGhost = (restoreCanvas = false) => {
       ghostCanvas?.remove();
       ghostCanvas = null;
-      originMask?.remove();
-      originMask = null;
+      if (restoreCanvas) {
+        restorePreDragCanvas();
+      } else {
+        preDragSnapshot = null;
+      }
     };
 
     const syncFrame = () => {
@@ -278,7 +338,10 @@ export class ImageLayerController {
     };
     syncFrame();
 
+    let committing = false;
+
     const commitTransform = async () => {
+      if (committing) return;
       const page = tab.doc.pages[pageIndex];
       if (!page) return;
       const changed =
@@ -287,8 +350,32 @@ export class ImageLayerController {
         Math.abs(curW - origW) > 1.5 ||
         Math.abs(curH - origH) > 1.5;
       if (!changed) {
-        cleanupGhost();
+        cleanupGhost(true);
         return;
+      }
+
+      committing = true;
+      committed = true;
+      ensureDragGhost();
+      let holdEl: HTMLElement | null = null;
+      if (ghostCanvas) {
+        const hold = document.createElement("div");
+        hold.className = "pdf-commit-hold";
+        const wrap = document.createElement("div");
+        wrap.style.position = "absolute";
+        wrap.style.left = `${curLeft}px`;
+        wrap.style.top = `${curTop}px`;
+        wrap.style.width = `${curW}px`;
+        wrap.style.height = `${curH}px`;
+        wrap.style.zIndex = "2";
+        wrap.style.pointerEvents = "none";
+        wrap.appendChild(ghostCanvas);
+        ghostCanvas = null;
+        hold.appendChild(wrap);
+        slot.appendChild(hold);
+        holdEl = hold;
+        frame.style.display = "none";
+        window.setTimeout(() => hold.remove(), 2500);
       }
 
       const ptPerPxX = page.widthPt / slotW;
@@ -306,16 +393,21 @@ export class ImageLayerController {
           widthPt,
           heightPt,
         });
-        cleanupGhost();
+        cleanupGhost(false);
         this.onMutated(updated, pageIndex, "Imagen actualizada (Ctrl+Z para deshacer)");
       } catch (err) {
-        cleanupGhost();
+        holdEl?.remove();
+        committed = false;
+        frame.style.display = "";
+        cleanupGhost(true);
         curLeft = origLeft;
         curTop = origTop;
         curW = origW;
         curH = origH;
         syncFrame();
         console.error("Update image transform error:", err);
+      } finally {
+        committing = false;
       }
     };
 
@@ -452,7 +544,14 @@ export class ImageLayerController {
 
     layer.appendChild(frame);
     frame.focus({ preventScroll: true });
-    this.active = { docId: tab.doc.docId, pageIndex, image: img, slot, frameEl: frame };
+    this.active = {
+      docId: tab.doc.docId,
+      pageIndex,
+      image: img,
+      slot,
+      frameEl: frame,
+      restoreCanvas: restorePreDragCanvas,
+    };
 
     store.update((d) => {
       d.statusMessage =

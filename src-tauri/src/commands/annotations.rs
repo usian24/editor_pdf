@@ -110,6 +110,19 @@ pub async fn list_page_images(
 }
 
 #[tauri::command]
+pub async fn render_page_image_bitmap(
+    engine: State<'_, PdfEngineHandle>,
+    doc_id: String,
+    page_index: u32,
+    object_index: u32,
+) -> Result<tauri::ipc::Response, PdfError> {
+    let frame = engine
+        .render_image_bitmap(doc_id, page_index, object_index)
+        .await?;
+    Ok(tauri::ipc::Response::new(frame))
+}
+
+#[tauri::command]
 pub async fn update_image_transform(
     engine: State<'_, PdfEngineHandle>,
     doc_id: String,

@@ -647,8 +647,14 @@ pub fn extract_paragraphs_from_page(
     Ok(result)
 }
 
-/// Renders the page PNG while temporarily hiding `hidden_object_indices` using
-/// `PdfPageTextRenderMode::Invisible`, preserving all table lines, cell borders and logos intact.
+enum SavedExcludeState {
+    TextMode(usize, PdfPageTextRenderMode),
+    Translated(usize),
+}
+
+/// Renders the page raw RGBA frame while temporarily hiding `hidden_object_indices`
+/// (both text via `PdfPageTextRenderMode::Invisible` and images/paths via temporary translation),
+/// preserving all table lines, cell borders, and underlying text completely intact.
 pub fn render_page_excluding_objects(
     doc: &mut PdfDocument<'static>,
     page_index: u32,
@@ -661,26 +667,27 @@ pub fn render_page_excluding_objects(
         .get(idx)
         .map_err(|_| PdfError::InvalidPage(page_index))?;
 
-    let mut saved_states: Vec<(usize, PdfPageTextRenderMode, Option<PdfColor>)> = Vec::new();
+    let count = page.objects().len();
+    let mut saved_states: Vec<SavedExcludeState> = Vec::new();
     for &obj_idx in hidden_object_indices {
         let u = obj_idx as usize;
+        if u >= count {
+            continue;
+        }
         if let Ok(mut obj) = page.objects().get(u) {
-            let prev_fill = obj.fill_color().ok();
-            let prev_mode = obj.as_text_object_mut().map(|t| t.render_mode());
-            if let Some(prev) = prev_mode {
-                let mut changed = false;
-                if let Some(text_obj) = obj.as_text_object_mut() {
-                    if text_obj
-                        .set_render_mode(PdfPageTextRenderMode::Invisible)
-                        .is_ok()
-                    {
-                        changed = true;
-                    }
+            if let Some(text_obj) = obj.as_text_object_mut() {
+                let prev_mode = text_obj.render_mode();
+                if text_obj
+                    .set_render_mode(PdfPageTextRenderMode::Invisible)
+                    .is_ok()
+                {
+                    saved_states.push(SavedExcludeState::TextMode(u, prev_mode));
                 }
-                let _ = obj.set_fill_color(PdfColor::new(0, 0, 0, 0));
-                if changed || prev_fill.is_some() {
-                    saved_states.push((u, prev, prev_fill));
-                }
+            } else if obj
+                .translate(PdfPoints::new(-50000.0), PdfPoints::new(-50000.0))
+                .is_ok()
+            {
+                saved_states.push(SavedExcludeState::Translated(u));
             }
         }
     }
@@ -700,15 +707,21 @@ pub fn render_page_excluding_objects(
         .map(|bitmap| (bitmap.width() as u32, bitmap.height() as u32, bitmap.as_rgba_bytes()))
         .map_err(|e| PdfError::Pdfium(format!("{e:?}")));
 
-    // Always restore original render modes and fill colors
+    // Always restore original render modes or exact positions without mutating fill alpha
     if !saved_states.is_empty() {
-        for (u, prev_mode, prev_fill) in saved_states {
-            if let Ok(mut obj) = page.objects().get(u) {
-                if let Some(text_obj) = obj.as_text_object_mut() {
-                    let _ = text_obj.set_render_mode(prev_mode);
+        for state in saved_states {
+            match state {
+                SavedExcludeState::TextMode(u, prev_mode) => {
+                    if let Ok(mut obj) = page.objects().get(u) {
+                        if let Some(text_obj) = obj.as_text_object_mut() {
+                            let _ = text_obj.set_render_mode(prev_mode);
+                        }
+                    }
                 }
-                if let Some(c) = prev_fill {
-                    let _ = obj.set_fill_color(c);
+                SavedExcludeState::Translated(u) => {
+                    if let Ok(mut obj) = page.objects().get(u) {
+                        let _ = obj.translate(PdfPoints::new(50000.0), PdfPoints::new(50000.0));
+                    }
                 }
             }
         }
@@ -899,6 +912,7 @@ pub fn apply_paragraph_edit_on_doc(
     }
 
     if !req.new_text.trim().is_empty() {
+        ensure_clean_overlay_stream(&mut page)?;
         let first_baseline_y = if req.baseline_y_pt > 0.0 {
             req.baseline_y_pt
         } else {
@@ -928,12 +942,39 @@ pub fn apply_paragraph_edit_on_doc(
                 )
                 .map_err(|e| PdfError::Pdfium(format!("{e:?}")))?;
             let _ = text_obj.set_fill_color(fill_color);
+            if let Some(t) = text_obj.as_text_object_mut() {
+                let _ = t.set_render_mode(PdfPageTextRenderMode::FilledUnstroked);
+            }
         }
     }
 
     page.regenerate_content()
         .map_err(|e| PdfError::Pdfium(format!("{e:?}")))?;
 
+    Ok(())
+}
+
+/// Normalizes unclosed graphics/clip states in loaded PDF content streams so newly added
+/// top-level text/image objects are never clipped or hidden by prior stream operators.
+pub fn ensure_clean_overlay_stream(page: &mut PdfPage<'_>) -> Result<(), PdfError> {
+    let count = page.objects().len();
+    if count == 0 {
+        return Ok(());
+    }
+    let mut objs = Vec::with_capacity(count);
+    for _ in 0..count {
+        if let Ok(mut obj) = page.objects_mut().remove_object_at_index(0) {
+            let _ = obj.transform(1.0, 0.0, 0.0, 1.0, 0.0, 0.0);
+            objs.push(obj);
+        }
+    }
+    page.regenerate_content()
+        .map_err(|e| PdfError::Pdfium(format!("{e:?}")))?;
+    for obj in objs {
+        page.objects_mut()
+            .add_object(obj)
+            .map_err(|e| PdfError::Pdfium(format!("{e:?}")))?;
+    }
     Ok(())
 }
 
@@ -968,6 +1009,8 @@ pub fn add_text_box_on_doc(
         .get(idx)
         .map_err(|_| PdfError::InvalidPage(page_index))?;
 
+    ensure_clean_overlay_stream(&mut page)?;
+
     let first_baseline_y = req.y_top_pt - (req.font_size_pt * 0.85);
     let step_y = req
         .line_height_pt
@@ -996,6 +1039,9 @@ pub fn add_text_box_on_doc(
             )
             .map_err(|e| PdfError::Pdfium(format!("{e:?}")))?;
         let _ = text_obj.set_fill_color(fill_color);
+        if let Some(t) = text_obj.as_text_object_mut() {
+            let _ = t.set_render_mode(PdfPageTextRenderMode::FilledUnstroked);
+        }
     }
 
     page.regenerate_content()
@@ -1025,6 +1071,8 @@ pub fn move_paragraph_on_doc(
             }
         }
     }
+
+    ensure_clean_overlay_stream(&mut page)?;
 
     page.regenerate_content()
         .map_err(|e| PdfError::Pdfium(format!("{e:?}")))?;
@@ -1077,6 +1125,8 @@ pub fn apply_redactions_on_page(
             .objects_mut()
             .create_path_object_rect(rect, None, None, Some(PdfColor::BLACK));
     }
+
+    ensure_clean_overlay_stream(page)?;
 
     page.regenerate_content()
         .map_err(|e| PdfError::Pdfium(format!("{e:?}")))?;
@@ -1331,5 +1381,184 @@ mod tests {
             assert_eq!(paras.len(), 5, "Expected 4 TOC lines + 1 floating box, got: {:?}", paras.iter().map(|p| &p.text).collect::<Vec<_>>());
             assert!(paras.iter().any(|p| p.text == "Título Flotante"));
         });
+    }
+
+    #[test]
+    fn added_title_renders_visible_dark_pixels_after_save_reload_and_direct_render() {
+        crate::pdf_engine::run_with_test_pdfium(|pdfium| {
+            let mut doc = pdfium.create_new_pdf().expect("create pdf");
+            let font = doc.fonts_mut().helvetica();
+            {
+                let mut page = doc
+                    .pages_mut()
+                    .create_page_at_start(PdfPagePaperSize::a4())
+                    .expect("create page");
+                page.objects_mut()
+                    .create_text_object(
+                        PdfPoints::new(72.0),
+                        PdfPoints::new(620.0),
+                        "3.5 API REST",
+                        font,
+                        PdfPoints::new(14.0),
+                    )
+                    .unwrap();
+                page.regenerate_content().unwrap();
+            }
+
+            // Simulate opening an existing saved PDF + hiding/restoring an existing paragraph via render_page_excluding_objects
+            let bytes = doc.save_to_bytes().unwrap();
+            let mut doc2 = pdfium.load_pdf_from_byte_vec(bytes, None).unwrap();
+            let _ = render_page_excluding_objects(&mut doc2, 0, 800, &[0]).unwrap();
+
+            add_text_box_on_doc(
+                &mut doc2,
+                0,
+                &AddTextBoxRequest {
+                    text: "HOLA CON TODOS".to_string(),
+                    x_pt: 220.0,
+                    y_top_pt: 680.0,
+                    max_width_pt: 260.0,
+                    font_size_pt: 24.0,
+                    font_name: "Arial".to_string(),
+                    is_bold: true,
+                    is_italic: false,
+                    color_hex: "#111827".to_string(),
+                    align: Some("left".to_string()),
+                    line_height_pt: Some(28.0),
+                    single_line_no_wrap: true,
+                },
+            )
+            .unwrap();
+
+            let page = doc2.pages().get(0).unwrap();
+            let cfg = PdfRenderConfig::new().set_target_width(800);
+            let bmp = page.render_with_config(&cfg).unwrap();
+            let rgba = bmp.as_rgba_bytes();
+            let w = bmp.width() as usize;
+            let h = bmp.height() as usize;
+            // Check ONLY upper right region (where HOLA CON TODOS sits, above 3.5 API REST)
+            let mut upper_dark = 0;
+            for y in 0..(h / 3) {
+                for x in (w / 3)..w {
+                    let i = (y * w + x) * 4;
+                    if rgba[i] < 100 && rgba[i + 1] < 100 && rgba[i + 2] < 100 && rgba[i + 3] > 200 {
+                        upper_dark += 1;
+                    }
+                }
+            }
+            assert!(
+                upper_dark > 200,
+                "Expected visible dark pixels for HOLA CON TODOS in upper region, got {upper_dark}"
+            );
+            // Also ensure original "3.5 API REST" restored after render_page_excluding_objects
+            let mut left_dark = 0;
+            for y in (h / 5)..(h / 2) {
+                for x in 0..(w / 3) {
+                    let i = (y * w + x) * 4;
+                    if rgba[i] < 100 && rgba[i + 1] < 100 && rgba[i + 2] < 100 && rgba[i + 3] > 200 {
+                        left_dark += 1;
+                    }
+                }
+            }
+            assert!(
+                left_dark > 50,
+                "Expected restored 3.5 API REST dark pixels after render_page_excluding_objects, got {left_dark}"
+            );
+
+            // Simulate an existing PDF page with a clipping/transform wrapper or partial clip stream
+            let raw_clipped_pdf = build_pdf_with_raw_stream(
+                "q 0 0 200 660 re W n BT /F1 14 Tf 72 620 Td (3.5 API REST) Tj ET Q",
+            );
+            let mut doc3 = pdfium.load_pdf_from_byte_vec(raw_clipped_pdf, None).unwrap();
+            add_text_box_on_doc(
+                &mut doc3,
+                0,
+                &AddTextBoxRequest {
+                    text: "HOLA CON TODOS".to_string(),
+                    x_pt: 220.0,
+                    y_top_pt: 680.0,
+                    max_width_pt: 260.0,
+                    font_size_pt: 24.0,
+                    font_name: "Arial".to_string(),
+                    is_bold: true,
+                    is_italic: false,
+                    color_hex: "#111827".to_string(),
+                    align: Some("left".to_string()),
+                    line_height_pt: Some(28.0),
+                    single_line_no_wrap: true,
+                },
+            )
+            .unwrap();
+            let page3 = doc3.pages().get(0).unwrap();
+            let bmp3 = page3.render_with_config(&cfg).unwrap();
+            let rgba3 = bmp3.as_rgba_bytes();
+            let mut upper3 = 0;
+            for y in 0..(bmp3.height() as usize / 3) {
+                for x in (bmp3.width() as usize / 3)..(bmp3.width() as usize) {
+                    let i = (y * bmp3.width() as usize + x) * 4;
+                    if rgba3[i] < 100 && rgba3[i + 1] < 100 && rgba3[i + 2] < 100 && rgba3[i + 3] > 200 {
+                        upper3 += 1;
+                    }
+                }
+            }
+            assert!(upper3 > 200, "Clipped stream test failed: got {upper3}");
+
+            // Test unclosed clip/alpha state or multi-stream page
+            let raw_unclosed = build_pdf_with_raw_stream(
+                "0 0 200 660 re W n 1 1 1 rg 0 0 595 842 re f 0 0 0 rg BT /F1 14 Tf 72 620 Td (3.5 API REST) Tj ET",
+            );
+            let mut doc4 = pdfium.load_pdf_from_byte_vec(raw_unclosed, None).unwrap();
+            add_text_box_on_doc(
+                &mut doc4,
+                0,
+                &AddTextBoxRequest {
+                    text: "HOLA CON TODOS".to_string(),
+                    x_pt: 220.0,
+                    y_top_pt: 680.0,
+                    max_width_pt: 260.0,
+                    font_size_pt: 24.0,
+                    font_name: "Arial".to_string(),
+                    is_bold: true,
+                    is_italic: false,
+                    color_hex: "#111827".to_string(),
+                    align: Some("left".to_string()),
+                    line_height_pt: Some(28.0),
+                    single_line_no_wrap: true,
+                },
+            )
+            .unwrap();
+            let page4 = doc4.pages().get(0).unwrap();
+            let bmp4 = page4.render_with_config(&cfg).unwrap();
+            let rgba4 = bmp4.as_rgba_bytes();
+            let mut upper4 = 0;
+            for y in 0..(bmp4.height() as usize / 3) {
+                for x in (bmp4.width() as usize / 3)..(bmp4.width() as usize) {
+                    let i = (y * bmp4.width() as usize + x) * 4;
+                    if rgba4[i] < 100 && rgba4[i + 1] < 100 && rgba4[i + 2] < 100 && rgba4[i + 3] > 200 {
+                        upper4 += 1;
+                    }
+                }
+            }
+            assert!(upper4 > 200, "Unclosed clip stream test failed: got {upper4}");
+        });
+    }
+
+    fn build_pdf_with_raw_stream(stream_body: &str) -> Vec<u8> {
+        let stream_bytes = stream_body.as_bytes();
+        let mut out = Vec::new();
+        out.extend_from_slice(b"%PDF-1.4\n");
+        let o1 = out.len();
+        out.extend_from_slice(b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n");
+        let o2 = out.len();
+        out.extend_from_slice(b"2 0 obj\n<< /Type /Pages /Kids [3 0 R] /Count 1 >>\nendobj\n");
+        let o3 = out.len();
+        out.extend_from_slice(b"3 0 obj\n<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>\nendobj\n");
+        let o4 = out.len();
+        out.extend_from_slice(b"4 0 obj\n<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>\nendobj\n");
+        let o5 = out.len();
+        out.extend_from_slice(format!("5 0 obj\n<< /Length {} >>\nstream\n{stream_body}\nendstream\nendobj\n", stream_bytes.len()).as_bytes());
+        let xref = out.len();
+        out.extend_from_slice(format!("xref\n0 6\n0000000000 65535 f \n{o1:010} 00000 n \n{o2:010} 00000 n \n{o3:010} 00000 n \n{o4:010} 00000 n \n{o5:010} 00000 n \ntrailer\n<< /Size 6 /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n").as_bytes());
+        out
     }
 }

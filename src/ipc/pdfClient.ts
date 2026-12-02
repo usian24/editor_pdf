@@ -546,6 +546,19 @@ export async function removeImageWhiteBg(
   });
 }
 
+export async function renderPageImageBitmap(
+  docId: string,
+  pageIndex: number,
+  objectIndex: number
+): Promise<RawRgbaFrame> {
+  const buffer = await invoke<ArrayBuffer>("render_page_image_bitmap", {
+    docId,
+    pageIndex,
+    objectIndex,
+  });
+  return decodeRawRgbaFrame(buffer);
+}
+
 export async function extractEditableParagraphs(
   docId: string,
   pageIndex: number

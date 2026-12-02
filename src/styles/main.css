@@ -976,6 +976,29 @@ body,
   pointer-events: none;
 }
 
+.pdf-commit-hold {
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  z-index: 26;
+}
+
+.pdf-commit-hold .image-drag-ghost {
+  opacity: 1;
+}
+
+.pdf-commit-hold-text {
+  position: absolute;
+  box-sizing: border-box;
+  background: transparent;
+  padding: 1px 2px;
+  margin: 0;
+  white-space: pre-wrap;
+  word-wrap: break-word;
+  overflow: hidden;
+  pointer-events: none;
+}
+
 /* White & Scarlet Floating Context Menu for Images */
 .scarlet-context-menu {
   position: fixed;
@@ -1059,7 +1082,7 @@ body,
   position: absolute;
   inset: 0;
   pointer-events: none;
-  z-index: 10;
+  z-index: 25;
 }
 
 .pdf-edit-layer.active {
@@ -1098,9 +1121,10 @@ body,
   white-space: pre-wrap;
   word-wrap: break-word;
   caret-color: #111827;
-  user-select: text;
-  -webkit-user-select: text;
-  cursor: text;
+  pointer-events: auto;
+  user-select: text !important;
+  -webkit-user-select: text !important;
+  cursor: text !important;
 }
 
 .inline-pdf-editor::selection {

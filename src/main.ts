@@ -3,7 +3,6 @@ import { open, save } from "@tauri-apps/plugin-dialog";
 import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import {
-  addTextBox,
   appendPdf,
   clearAllRecoveryEntries,
   closeDocument,
@@ -892,6 +891,7 @@ document.getElementById("btnInsertPdf")!.addEventListener("click", () => void ha
 document.getElementById("btnMerge")!.addEventListener("click", () => void handleMergePdfs());
 
 async function handleUndo(): Promise<void> {
+  viewer.dismissActiveEdit();
   const tab = store.getActiveTab();
   if (!tab || !tab.doc.canUndo) return;
   try {
@@ -910,6 +910,7 @@ async function handleUndo(): Promise<void> {
 }
 
 async function handleRedo(): Promise<void> {
+  viewer.dismissActiveEdit();
   const tab = store.getActiveTab();
   if (!tab || !tab.doc.canRedo) return;
   try {
@@ -954,7 +955,13 @@ async function handleAddPreset(kind: "title" | "subtitle" | "paragraph"): Promis
     target?.yTopPt ?? Math.min(dim.heightPt - 48, dim.heightPt * 0.55);
 
   try {
-    const updated = await addTextBox(tab.doc.docId, pageIdx, {
+    store.update((draft) => {
+      draft.toolMode = "edit-text";
+      draft.statusMessage =
+        "Caja flotante sin fondo: escribe o arrastra el borde rojo y haz clic fuera para fijar";
+    });
+    await viewer.openFloatingDraftBox({
+      pageIndex: pageIdx,
       text,
       xPt,
       yTopPt,
@@ -965,18 +972,9 @@ async function handleAddPreset(kind: "title" | "subtitle" | "paragraph"): Promis
       isItalic: false,
       colorHex: "#111827",
       align: "left",
+      singleLineNoWrap: kind !== "paragraph",
+      selectAll: true,
     });
-    store.update((draft) => {
-      const t = draft.tabs.find((x) => x.doc.docId === tab.doc.docId);
-      if (t) {
-        t.doc = updated;
-        t.dirty = true;
-      }
-      draft.toolMode = "edit-text";
-      draft.statusMessage =
-        "Caja independiente lista: escribe o arrastra los bordes del marco para ubicarla";
-    });
-    await viewer.openNewestMatchingText(pageIdx, text, true, xPt, yTopPt);
   } catch (err) {
     showToast(`Error al insertar texto: ${String(err)}`);
   }
@@ -1029,11 +1027,20 @@ async function pasteRichClone(source?: RichCopiedText): Promise<void> {
   }
 
   const boxW = Math.min(dim.widthPt - 48, Math.max(80, model.maxWidthPt));
-  const xPt = Math.max(24, (dim.widthPt - boxW) * 0.5);
-  const yTopPt = dim.heightPt * 0.62;
+  const estHeightPt = Math.max(model.fontSizePt * 1.4, model.lineHeightPt);
+  const visibleTarget = viewer.getVisibleInsertionTarget(boxW, estHeightPt);
+  const targetPageIdx = visibleTarget?.pageIndex ?? pageIdx;
+  const targetDim = tab.doc.pages[targetPageIdx] ?? dim;
+  const xPt = visibleTarget?.xPt ?? Math.max(24, (targetDim.widthPt - boxW) * 0.5);
+  const yTopPt = visibleTarget?.yTopPt ?? targetDim.heightPt * 0.62;
 
   try {
-    const updated = await addTextBox(tab.doc.docId, pageIdx, {
+    store.update((draft) => {
+      draft.toolMode = "edit-text";
+      draft.statusMessage = `Copia lista sin fondo (${model.fontName} ${Number(model.fontSizePt.toFixed(1))}pt) — arrastra el borde para ubicarla`;
+    });
+    await viewer.openFloatingDraftBox({
+      pageIndex: targetPageIdx,
       text: model.text,
       xPt,
       yTopPt,
@@ -1046,17 +1053,8 @@ async function pasteRichClone(source?: RichCopiedText): Promise<void> {
       align: model.align,
       lineHeightPt: model.lineHeightPt,
       singleLineNoWrap: model.singleLineNoWrap,
+      selectAll: false,
     });
-    store.update((draft) => {
-      const t = draft.tabs.find((x) => x.doc.docId === tab.doc.docId);
-      if (t) {
-        t.doc = updated;
-        t.dirty = true;
-      }
-      draft.toolMode = "edit-text";
-      draft.statusMessage = `Copia idéntica pegada (${model.fontName} ${Number(model.fontSizePt.toFixed(1))}pt) — arrastra el borde para ubicarla`;
-    });
-    await viewer.openNewestMatchingText(pageIdx, model.text, false);
   } catch (err) {
     showToast(`Error al pegar copia: ${String(err)}`);
   }

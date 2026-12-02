@@ -46,6 +46,7 @@ pub fn run() {
             commands::annotations::insert_image,
             commands::annotations::insert_image_file,
             commands::annotations::list_page_images,
+            commands::annotations::render_page_image_bitmap,
             commands::annotations::update_image_transform,
             commands::annotations::delete_page_object,
             commands::annotations::set_image_z_order,

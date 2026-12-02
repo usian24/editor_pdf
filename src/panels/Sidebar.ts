@@ -21,6 +21,7 @@ export class SidebarPanel {
   private thumbUrls = new Map<number, string>();
   private lastKey = "";
   private lastRev = 0;
+  private revisionRefreshTimer: number | null = null;
   private actions: SidebarActions;
   private contextMenu: HTMLElement | null = null;
 
@@ -341,13 +342,24 @@ export class SidebarPanel {
     } else if (this.lastRev !== tab.doc.revision) {
       this.lastRev = tab.doc.revision;
       if (activeTab === "thumbnails") {
-        const cards = this.contentEl.querySelectorAll<HTMLElement>(".thumb-card");
-        cards.forEach((card) => {
-          const idx = Number(card.dataset.pageIndex ?? 0);
-          if (idx === tab.currentPage || this.thumbUrls.has(idx)) {
-            void this.loadThumb(tab.doc.docId, idx, card);
-          }
-        });
+        if (this.revisionRefreshTimer !== null) {
+          window.clearTimeout(this.revisionRefreshTimer);
+        }
+        const targetDocId = tab.doc.docId;
+        const targetRev = tab.doc.revision;
+        const activePage = tab.currentPage;
+        // Debounce PNG thumbnail re-renders so rapid Ctrl+Z bursts never stall pdfium-worker
+        this.revisionRefreshTimer = window.setTimeout(() => {
+          this.revisionRefreshTimer = null;
+          if (this.lastRev !== targetRev) return;
+          const cards = this.contentEl.querySelectorAll<HTMLElement>(".thumb-card");
+          cards.forEach((card) => {
+            const idx = Number(card.dataset.pageIndex ?? 0);
+            if (idx === activePage || this.thumbUrls.has(idx)) {
+              void this.loadThumb(targetDocId, idx, card);
+            }
+          });
+        }, 220);
       }
     }
 
@@ -361,6 +373,10 @@ export class SidebarPanel {
   }
 
   private clear(): void {
+    if (this.revisionRefreshTimer !== null) {
+      window.clearTimeout(this.revisionRefreshTimer);
+      this.revisionRefreshTimer = null;
+    }
     this.closeContextMenu();
     this.observer?.disconnect();
     this.observer = null;

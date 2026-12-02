@@ -1,8 +1,10 @@
 import {
+  addTextBox,
   applyParagraphEdit,
   extractEditableParagraphs,
   getPageTextLayout,
   moveParagraph,
+  renderPageExcludingFrame,
   renderPageFrame,
   type DocumentInfo,
   type EditableParagraph,
@@ -34,6 +36,23 @@ interface ActiveInlineEdit {
   applyStyle: (style: RichCopiedText) => void;
 }
 
+export interface FloatingDraftOptions {
+  pageIndex: number;
+  text: string;
+  xPt: number;
+  yTopPt: number;
+  maxWidthPt: number;
+  fontSizePt: number;
+  fontName: string;
+  isBold: boolean;
+  isItalic: boolean;
+  colorHex: string;
+  align: "left" | "center" | "right";
+  lineHeightPt?: number;
+  singleLineNoWrap: boolean;
+  selectAll?: boolean;
+}
+
 export class PdfViewer {
   private container: HTMLElement;
   private ribbonGroup: HTMLElement;
@@ -49,6 +68,11 @@ export class PdfViewer {
     rectsPt: RectPt[];
   } | null = null;
   private paraCache = new Map<number, EditableParagraph[]>();
+  private historyFrameCache = new Map<
+    string,
+    { width: number; height: number; imageData: ImageData }
+  >();
+  private deferredHydrateTimers = new Map<number, number>();
   private activeDocId = "";
   private activePageCount = 0;
   private activeRevision = 0;
@@ -451,8 +475,113 @@ export class PdfViewer {
     }
   }
 
+  public async openFloatingDraftBox(opts: FloatingDraftOptions): Promise<void> {
+    const tab = store.getActiveTab();
+    if (!tab) return;
+    const pageDim = tab.doc.pages[opts.pageIndex];
+    if (!pageDim) return;
+
+    if (this.currentToolMode !== "edit-text") {
+      store.update((draft) => {
+        draft.toolMode = "edit-text";
+      });
+    }
+
+    const slot = this.container.querySelector<HTMLElement>(
+      `.pdf-page-slot[data-page-index="${opts.pageIndex}"]`
+    );
+    const editLayer = slot?.querySelector<HTMLElement>(".pdf-edit-layer");
+    if (!slot || !editLayer) return;
+
+    const lineHeightPt = opts.lineHeightPt ?? opts.fontSizePt * 1.25;
+    const lineCount = Math.max(1, opts.text.split("\n").length);
+    const totalH = opts.singleLineNoWrap
+      ? opts.fontSizePt * 1.15
+      : lineCount * lineHeightPt;
+
+    const draftPara: EditableParagraph = {
+      id: `__floating_draft_${Date.now()}`,
+      text: opts.text,
+      inTableCell: false,
+      boundsPt: {
+        left: opts.xPt,
+        right: opts.xPt + opts.maxWidthPt,
+        top: opts.yTopPt,
+        bottom: opts.yTopPt - totalH,
+      },
+      normBounds: {
+        left: opts.xPt / pageDim.widthPt,
+        right: (opts.xPt + opts.maxWidthPt) / pageDim.widthPt,
+        top: 1 - opts.yTopPt / pageDim.heightPt,
+        bottom: 1 - (opts.yTopPt - totalH) / pageDim.heightPt,
+      },
+      lineNormRects: [],
+      objectIndices: [],
+      fontSizePt: opts.fontSizePt,
+      lineHeightPt,
+      fontName: opts.fontName,
+      isBold: opts.isBold,
+      isItalic: opts.isItalic,
+      colorHex: opts.colorHex,
+      maxWidthPt: opts.maxWidthPt,
+      baselineYPt: opts.yTopPt - opts.fontSizePt * 0.85,
+    };
+
+    const sr = slot.getBoundingClientRect();
+    const pxPerPt = slot.clientWidth / pageDim.widthPt;
+    const fakeEvt = {
+      clientX: sr.left + (opts.xPt + opts.maxWidthPt) * pxPerPt,
+      clientY: sr.top + (pageDim.heightPt - opts.yTopPt) * pxPerPt,
+    } as MouseEvent;
+
+    await this.openInlineEditor(
+      editLayer,
+      slot,
+      tab,
+      opts.pageIndex,
+      draftPara,
+      fakeEvt,
+      false,
+      opts.selectAll ?? true,
+      undefined,
+      {
+        isNewDraft: true,
+        singleLineNoWrap: opts.singleLineNoWrap,
+        align: opts.align,
+      }
+    );
+  }
+
+  private putHistoryFrame(
+    key: string,
+    width: number,
+    height: number,
+    imageData: ImageData
+  ): void {
+    this.historyFrameCache.delete(key);
+    this.historyFrameCache.set(key, { width, height, imageData });
+    if (this.historyFrameCache.size > 36) {
+      const oldest = this.historyFrameCache.keys().next().value;
+      if (oldest !== undefined) {
+        this.historyFrameCache.delete(oldest);
+      }
+    }
+  }
+
+  private clearCommitHolds(slot: HTMLElement): void {
+    slot.querySelectorAll(".pdf-commit-hold").forEach((el) => el.remove());
+  }
+
+  private clearDeferredTimers(): void {
+    for (const timer of this.deferredHydrateTimers.values()) {
+      window.clearTimeout(timer);
+    }
+    this.deferredHydrateTimers.clear();
+  }
+
   private clearSlots(): void {
     this.dismissActiveEdit();
+    this.clearDeferredTimers();
     this.imageLayer.clearAll();
     this.observer?.disconnect();
     this.observer = null;
@@ -469,7 +598,7 @@ export class PdfViewer {
     this.container.innerHTML = "";
   }
 
-  private dismissActiveEdit(): void {
+  public dismissActiveEdit(): void {
     if (!this.activeEdit) return;
     this.activeEdit.cancel();
   }
@@ -610,72 +739,113 @@ export class PdfViewer {
     );
     const key = `${tab.doc.docId}:${tab.doc.revision}:${pageIndex}:${targetWidth}`;
 
+    let cacheHit = false;
     if (this.renderedKeys.get(pageIndex) !== key) {
       this.renderedKeys.set(pageIndex, key);
-      try {
-        const frame = await renderPageFrame(tab.doc.docId, pageIndex, targetWidth);
-        if (this.renderedKeys.get(pageIndex) !== key) return;
+      const cached = this.historyFrameCache.get(key);
+      if (cached) {
+        cacheHit = true;
+        // Refresh MRU position and paint synchronously in <1ms (0ms Ctrl+Z / Ctrl+Y)
+        this.historyFrameCache.delete(key);
+        this.historyFrameCache.set(key, cached);
         const canvas = slot.querySelector<HTMLCanvasElement>(".pdf-page-canvas");
         if (canvas) {
-          canvas.width = frame.width;
-          canvas.height = frame.height;
-          const ctx = canvas.getContext("2d");
-          if (ctx) {
-            const imgData = new ImageData(
-              new Uint8ClampedArray(frame.rgba),
-              frame.width,
-              frame.height
-            );
-            ctx.putImageData(imgData, 0, 0);
+          canvas.width = cached.width;
+          canvas.height = cached.height;
+          canvas.getContext("2d")?.putImageData(cached.imageData, 0, 0);
+        }
+        this.clearCommitHolds(slot);
+      } else {
+        try {
+          const frame = await renderPageFrame(tab.doc.docId, pageIndex, targetWidth);
+          if (this.renderedKeys.get(pageIndex) !== key) return;
+          const imgData = new ImageData(
+            new Uint8ClampedArray(frame.rgba),
+            frame.width,
+            frame.height
+          );
+          this.putHistoryFrame(key, frame.width, frame.height, imgData);
+          const canvas = slot.querySelector<HTMLCanvasElement>(".pdf-page-canvas");
+          if (canvas) {
+            canvas.width = frame.width;
+            canvas.height = frame.height;
+            canvas.getContext("2d")?.putImageData(imgData, 0, 0);
           }
+          this.clearCommitHolds(slot);
+        } catch (err) {
+          console.error("Render error page", pageIndex, err);
         }
-      } catch (err) {
-        console.error("Render error page", pageIndex, err);
       }
     }
 
-    const annotKey = `${tab.doc.docId}:${tab.doc.revision}`;
-    if (this.annotKeys.get(pageIndex) !== annotKey) {
-      this.annotKeys.set(pageIndex, annotKey);
-      void refreshAnnotationPins(
-        slot,
-        tab.doc.docId,
-        pageIndex,
-        this.handleAnnotationMutated
-      );
+    const prevTimer = this.deferredHydrateTimers.get(pageIndex);
+    if (prevTimer !== undefined) {
+      window.clearTimeout(prevTimer);
     }
 
-    void this.imageLayer.ensurePageImages(slot, tab, pageIndex);
+    const docIdSnap = tab.doc.docId;
+    const revSnap = tab.doc.revision;
+    const delayMs = cacheHit ? 140 : 40;
 
-    if (!this.textLoaded.has(pageIndex)) {
-      this.textLoaded.add(pageIndex);
-      try {
-        const chars = await getPageTextLayout(tab.doc.docId, pageIndex);
-        const textLayer = slot.querySelector<HTMLElement>(".pdf-text-layer");
-        if (textLayer) {
-          this.renderTextLayer(textLayer, chars, pageIndex);
-        }
-      } catch (err) {
-        console.error("Text layout error page", pageIndex, err);
+    // Defer secondary parsing (annotations, images, char rects, paragraphs) so rapid Ctrl+Z/Y stays 0ms instant
+    const timerId = window.setTimeout(() => {
+      this.deferredHydrateTimers.delete(pageIndex);
+      const curTab = store.getActiveTab();
+      if (
+        !curTab ||
+        curTab.doc.docId !== docIdSnap ||
+        curTab.doc.revision !== revSnap ||
+        this.renderedKeys.get(pageIndex) !== key
+      ) {
+        return;
       }
-    }
 
-    // Pre-warm paragraph cache so double-click is 0ms instant
-    if (!this.paraCache.has(pageIndex)) {
-      void extractEditableParagraphs(tab.doc.docId, pageIndex)
-        .then((paras) => {
-          if (this.activeDocId === tab.doc.docId) {
-            this.paraCache.set(pageIndex, paras);
-            if (this.currentToolMode === "edit-text") {
-              this.mountHitBoxes(slot, tab, pageIndex, paras);
+      const annotKey = `${docIdSnap}:${revSnap}`;
+      if (this.annotKeys.get(pageIndex) !== annotKey) {
+        this.annotKeys.set(pageIndex, annotKey);
+        void refreshAnnotationPins(
+          slot,
+          docIdSnap,
+          pageIndex,
+          this.handleAnnotationMutated
+        );
+      }
+
+      void this.imageLayer.ensurePageImages(slot, curTab, pageIndex);
+
+      if (!this.textLoaded.has(pageIndex)) {
+        this.textLoaded.add(pageIndex);
+        void getPageTextLayout(docIdSnap, pageIndex)
+          .then((chars) => {
+            if (this.renderedKeys.get(pageIndex) !== key) return;
+            const textLayer = slot.querySelector<HTMLElement>(".pdf-text-layer");
+            if (textLayer) {
+              this.renderTextLayer(textLayer, chars, pageIndex);
             }
-          }
-        })
-        .catch(() => undefined);
-    } else if (this.currentToolMode === "edit-text") {
-      const paras = this.paraCache.get(pageIndex);
-      if (paras) this.mountHitBoxes(slot, tab, pageIndex, paras);
-    }
+          })
+          .catch((err) => {
+            console.error("Text layout error page", pageIndex, err);
+          });
+      }
+
+      if (!this.paraCache.has(pageIndex)) {
+        void extractEditableParagraphs(docIdSnap, pageIndex)
+          .then((paras) => {
+            if (this.activeDocId === docIdSnap && this.renderedKeys.get(pageIndex) === key) {
+              this.paraCache.set(pageIndex, paras);
+              if (this.currentToolMode === "edit-text") {
+                this.mountHitBoxes(slot, curTab, pageIndex, paras);
+              }
+            }
+          })
+          .catch(() => undefined);
+      } else if (this.currentToolMode === "edit-text") {
+        const paras = this.paraCache.get(pageIndex);
+        if (paras) this.mountHitBoxes(slot, curTab, pageIndex, paras);
+      }
+    }, delayMs);
+
+    this.deferredHydrateTimers.set(pageIndex, timerId);
   }
 
   private updateEditLayersVisibility(tab: TabSession): void {
@@ -1077,7 +1247,12 @@ export class PdfViewer {
     clickEvent: MouseEvent,
     selectWord: boolean,
     selectAll = false,
-    dragStartEvent?: { clientX: number; clientY: number }
+    dragStartEvent?: { clientX: number; clientY: number },
+    draftOptions?: {
+      isNewDraft: true;
+      singleLineNoWrap: boolean;
+      align: "left" | "center" | "right";
+    }
   ): Promise<void> {
     this.imageLayer.clearSelection();
     this.imageLayer.closeContextMenu();
@@ -1086,10 +1261,12 @@ export class PdfViewer {
     const pageDim = tab.doc.pages[pageIndex];
     if (!pageDim) return;
 
+    const isNewDraft = Boolean(draftOptions?.isNewDraft);
     const pxPerPt = slot.clientWidth / pageDim.widthPt;
-    const isSingleLine =
-      !para.text.includes("\n") &&
-      para.boundsPt.top - para.boundsPt.bottom < para.fontSizePt * 1.9;
+    const isSingleLine = draftOptions
+      ? draftOptions.singleLineNoWrap
+      : !para.text.includes("\n") &&
+        para.boundsPt.top - para.boundsPt.bottom < para.fontSizePt * 1.9;
     const initialLeftPx = para.boundsPt.left * pxPerPt;
     const baselineAdjustPt = isSingleLine
       ? para.fontSizePt * 0.09
@@ -1098,6 +1275,7 @@ export class PdfViewer {
 
     // If interacting with the paragraph already open, update selection range accurately
     if (
+      !isNewDraft &&
       this.activeEdit &&
       this.activeEdit.paraId === para.id &&
       this.activeEdit.pageIndex === pageIndex
@@ -1136,14 +1314,16 @@ export class PdfViewer {
     try {
       if (this.activeEdit) {
         await this.activeEdit.commit();
-        const freshList =
-          this.paraCache.get(pageIndex) ??
-          (await extractEditableParagraphs(tab.doc.docId, pageIndex));
-        this.paraCache.set(pageIndex, freshList);
-        para =
-          freshList.find((p) => p.id === para.id) ??
-          freshList.find((p) => p.text === para.text) ??
-          para;
+        if (!isNewDraft) {
+          const freshList =
+            this.paraCache.get(pageIndex) ??
+            (await extractEditableParagraphs(tab.doc.docId, pageIndex));
+          this.paraCache.set(pageIndex, freshList);
+          para =
+            freshList.find((p) => p.id === para.id) ??
+            freshList.find((p) => p.text === para.text) ??
+            para;
+        }
       }
 
       let rawFontName = para.fontName;
@@ -1153,14 +1333,28 @@ export class PdfViewer {
       let isBold = para.isBold;
       let isItalic = para.isItalic;
       let colorHex = para.colorHex;
-      let align: "left" | "center" | "right" = "left";
+      let align: "left" | "center" | "right" = draftOptions?.align ?? "left";
       let dirty = false;
       let closed = false;
 
-      // 0ms Instant Mask: cover ONLY the tight original glyph lines using sampled canvas background
+      const pageCanvas = slot.querySelector<HTMLCanvasElement>(".pdf-page-canvas");
+      let preEditSnapshot: ImageData | null = null;
+      let cleanBgApplied = isNewDraft;
+      if (!isNewDraft && pageCanvas && pageCanvas.width > 0 && pageCanvas.height > 0) {
+        try {
+          preEditSnapshot =
+            pageCanvas.getContext("2d")?.getImageData(0, 0, pageCanvas.width, pageCanvas.height) ??
+            null;
+        } catch {
+          preEditSnapshot = null;
+        }
+      }
+
+      // Brief fallback mask ONLY while renderPageExcludingFrame removes the edited glyphs (~15ms).
+      // New floating boxes (Título / Subtítulo / Párrafo) NEVER create a background box.
       const maskLayer = slot.querySelector<HTMLElement>(".pdf-mask-layer");
-      const bgSample = this.sampleBackgroundRgb(slot, para.normBounds);
-      if (maskLayer) {
+      if (!isNewDraft && maskLayer) {
+        const bgSample = this.sampleBackgroundRgb(slot, para.normBounds);
         maskLayer.innerHTML = "";
         const rectsToMask =
           para.lineNormRects.length > 0 ? para.lineNormRects : [para.normBounds];
@@ -1174,11 +1368,39 @@ export class PdfViewer {
           patch.style.background = bgSample;
           maskLayer.appendChild(patch);
         }
+      } else if (maskLayer) {
+        maskLayer.innerHTML = "";
       }
 
       const clearMask = () => {
         if (maskLayer) maskLayer.innerHTML = "";
       };
+
+      if (!isNewDraft && para.objectIndices.length > 0 && pageCanvas && pageCanvas.width > 0) {
+        const reqWidth = pageCanvas.width;
+        void renderPageExcludingFrame(tab.doc.docId, pageIndex, reqWidth, para.objectIndices)
+          .then((cleanFrame) => {
+            if (closed) return;
+            const c = slot.querySelector<HTMLCanvasElement>(".pdf-page-canvas");
+            if (c && c.width === cleanFrame.width && c.height === cleanFrame.height) {
+              const ctx = c.getContext("2d");
+              if (ctx) {
+                ctx.putImageData(
+                  new ImageData(
+                    new Uint8ClampedArray(cleanFrame.rgba),
+                    cleanFrame.width,
+                    cleanFrame.height
+                  ),
+                  0,
+                  0
+                );
+                cleanBgApplied = true;
+                clearMask();
+              }
+            }
+          })
+          .catch(() => undefined);
+      }
 
       const textarea = document.createElement("textarea");
       textarea.className = "inline-pdf-editor";
@@ -1186,13 +1408,15 @@ export class PdfViewer {
       textarea.value = para.text;
       textarea.spellcheck = false;
 
-      let singleLineNoWrap = isSingleLine;
+      let singleLineNoWrap = draftOptions ? draftOptions.singleLineNoWrap : isSingleLine;
       let widthManuallyResized = false;
       let wrapWidthPt = para.maxWidthPt;
       let curLeftPx = initialLeftPx;
       let curTopPx = initialTopPx;
       let curWidthPx = isSingleLine
-        ? Math.max(36, (para.boundsPt.right - para.boundsPt.left) * pxPerPt + 8)
+        ? isNewDraft
+          ? 48
+          : Math.max(36, (para.boundsPt.right - para.boundsPt.left) * pxPerPt + 8)
         : Math.max(48, para.maxWidthPt * pxPerPt);
 
       // Canva-style continuous thicker rounded frame with move-edges, corner font-scalers, and side wrap-handles
@@ -1307,11 +1531,11 @@ export class PdfViewer {
 
         if (!widthManuallyResized && isSingleLine && !textarea.value.includes("\n") && align === "left") {
           const origSpanPx =
-            !dirty && textarea.value === para.text
+            !isNewDraft && !dirty && textarea.value === para.text
               ? (para.boundsPt.right - para.boundsPt.left) * pxPerPt + 6
               : 0;
           curWidthPx = Math.max(28, measureMaxLinePx(), origSpanPx);
-          if (!dirty && textarea.value === para.text && textarea.value.length > 1) {
+          if (!isNewDraft && !dirty && textarea.value === para.text && textarea.value.length > 1) {
             const pdfTextPx = (para.boundsPt.right - para.boundsPt.left) * pxPerPt;
             const cssTextPx = Math.max(1, measureMaxLinePx() - 14);
             const perChar = (pdfTextPx - cssTextPx) / (textarea.value.length - 1);
@@ -1334,7 +1558,9 @@ export class PdfViewer {
         textarea.style.width = `${totalW.toFixed(1)}px`;
         textarea.style.height = "1px";
         const contentH = singleTight
-          ? Math.max(fontPx * 1.08, (para.boundsPt.top - para.boundsPt.bottom) * pxPerPt * (fontSizePt / Math.max(1, para.fontSizePt)) + 2)
+          ? isNewDraft
+            ? fontPx * 1.12
+            : Math.max(fontPx * 1.08, (para.boundsPt.top - para.boundsPt.bottom) * pxPerPt * (fontSizePt / Math.max(1, para.fontSizePt)) + 2)
           : Math.max(textarea.scrollHeight - PAD_Y * 2, fontPx * 1.08);
         const totalH = contentH + PAD_Y * 2;
         textarea.style.height = `${totalH.toFixed(1)}px`;
@@ -1439,8 +1665,10 @@ export class PdfViewer {
 
       const activeHits: HTMLElement[] = [];
       editLayer.querySelectorAll<HTMLElement>(".edit-para-hit").forEach((el) => {
-        el.style.pointerEvents = "none";
-        activeHits.push(el);
+        if (el.dataset.paraId === para.id) {
+          el.style.pointerEvents = "none";
+          activeHits.push(el);
+        }
       });
 
       const isInsideKeepAliveTarget = (target: HTMLElement | null): boolean => {
@@ -1450,7 +1678,7 @@ export class PdfViewer {
             textarea.contains(target) ||
             target === boxFrame ||
             boxFrame.contains(target) ||
-            target.closest(".ribbon-tab-content") ||
+            target.closest(".ribbon-bar") ||
             target.closest(".ribbon-tabs") ||
             target.closest(".word-header") ||
             target.closest(".scarlet-context-menu")
@@ -1475,7 +1703,7 @@ export class PdfViewer {
             !target.closest(".box-edge") &&
             !target.closest(".box-corner") &&
             !target.closest(".box-side") &&
-            !target.closest(".ribbon-tab-content") &&
+            !target.closest(".ribbon-bar") &&
             !target.closest(".ribbon-tabs") &&
             !target.closest(".word-header") &&
             !target.closest(".scarlet-context-menu")
@@ -1502,7 +1730,13 @@ export class PdfViewer {
         const dxPt = (curLeftPx - initialLeftPx) / pxPerPt;
         const dyPt = -(curTopPx - initialTopPx) / pxPerPt;
         const moved = Math.abs(dxPt) > 0.25 || Math.abs(dyPt) > 0.25;
-        if (dirty || moved || textarea.value !== para.text) {
+        if (isNewDraft) {
+          if (textarea.value.trim().length > 0) {
+            void commit();
+          } else {
+            cancel();
+          }
+        } else if (dirty || moved || textarea.value !== para.text) {
           void commit();
         } else {
           cancel();
@@ -1511,7 +1745,42 @@ export class PdfViewer {
 
       document.addEventListener("mousedown", onDocMouseDown, true);
 
-      const cleanupEditor = () => {
+      const createCommitHold = (includeMaskFallback: boolean): HTMLElement => {
+        const hold = document.createElement("div");
+        hold.className = "pdf-commit-hold";
+        if (includeMaskFallback && maskLayer && maskLayer.childNodes.length > 0) {
+          while (maskLayer.firstChild) {
+            const child = maskLayer.firstChild as HTMLElement;
+            child.style.zIndex = "1";
+            hold.appendChild(child);
+          }
+        }
+        if (textarea.value.length > 0) {
+          const mirror = document.createElement("div");
+          mirror.className = "pdf-commit-hold-text";
+          mirror.style.left = textarea.style.left;
+          mirror.style.top = textarea.style.top;
+          mirror.style.width = textarea.style.width;
+          mirror.style.height = textarea.style.height;
+          mirror.style.fontSize = textarea.style.fontSize;
+          mirror.style.lineHeight = textarea.style.lineHeight;
+          mirror.style.fontFamily = textarea.style.fontFamily;
+          mirror.style.fontWeight = textarea.style.fontWeight;
+          mirror.style.fontStyle = textarea.style.fontStyle;
+          mirror.style.color = textarea.style.color;
+          mirror.style.textAlign = textarea.style.textAlign;
+          mirror.style.whiteSpace = textarea.style.whiteSpace;
+          mirror.style.letterSpacing = textarea.style.letterSpacing;
+          mirror.style.zIndex = "2";
+          mirror.textContent = textarea.value;
+          hold.appendChild(mirror);
+        }
+        slot.appendChild(hold);
+        window.setTimeout(() => hold.remove(), 2500);
+        return hold;
+      };
+
+      const cleanupEditor = (restoreCanvas = false) => {
         document.removeEventListener("mousedown", onDocMouseDown, true);
         for (const el of activeHits) {
           el.style.pointerEvents = "";
@@ -1521,12 +1790,18 @@ export class PdfViewer {
         textarea.remove();
         this.activeEdit = null;
         this.setRibbonControlsEnabled(false);
+        if (restoreCanvas && preEditSnapshot) {
+          const c = slot.querySelector<HTMLCanvasElement>(".pdf-page-canvas");
+          if (c && c.width === preEditSnapshot.width && c.height === preEditSnapshot.height) {
+            c.getContext("2d")?.putImageData(preEditSnapshot, 0, 0);
+          }
+        }
       };
 
       const cancel = () => {
         if (closed) return;
         closed = true;
-        cleanupEditor();
+        cleanupEditor(true);
       };
 
       const getSnapshot = (): RichCopiedText => {
@@ -1562,75 +1837,139 @@ export class PdfViewer {
         textarea.focus();
       };
 
+      let commitPromise: Promise<void> | null = null;
       const commit = async () => {
+        if (commitPromise) return commitPromise;
         if (closed) return;
         closed = true;
-        const dxPt = (curLeftPx - initialLeftPx) / pxPerPt;
-        const dyPt = -(curTopPx - initialTopPx) / pxPerPt;
-        const moved = Math.abs(dxPt) > 0.25 || Math.abs(dyPt) > 0.25;
-        const sizeChanged = Math.abs(fontSizePt - para.fontSizePt) > 0.05;
-        const newText = textarea.value;
-        const styleOrWrapChanged =
-          dirty ||
-          sizeChanged ||
-          isBold !== para.isBold ||
-          isItalic !== para.isItalic ||
-          colorHex !== para.colorHex ||
-          align !== "left" ||
-          widthManuallyResized;
+        commitPromise = (async () => {
+          const newText = textarea.value;
 
-        if (!moved && !styleOrWrapChanged && newText === para.text) {
-          cleanupEditor();
-          return;
-        }
+          if (isNewDraft) {
+            if (!newText.trim()) {
+              cleanupEditor(false);
+              return;
+            }
+            const hold = createCommitHold(false);
+            const singleTight =
+              isSingleLine && !newText.includes("\n") && !widthManuallyResized;
+            const effectiveLinePt = singleTight
+              ? fontSizePt * 1.06
+              : fontSizePt * lineHeightRatio;
+            const finalXPt = Math.max(0, curLeftPx / pxPerPt);
+            const finalYTopPt =
+              pageDim.heightPt -
+              curTopPx / pxPerPt -
+              Math.max(0, (effectiveLinePt - fontSizePt) * 0.5);
+            const finalMaxW = Math.max(24, curWidthPx / pxPerPt);
+            const finalLineHeightPt = fontSizePt * lineHeightRatio;
+            const finalSingleNoWrap = singleLineNoWrap && !newText.includes("\n");
+            cleanupEditor(false);
+            try {
+              const updatedDoc = await addTextBox(tab.doc.docId, pageIndex, {
+                text: newText,
+                xPt: finalXPt,
+                yTopPt: finalYTopPt,
+                maxWidthPt: finalMaxW,
+                fontSizePt,
+                fontName: rawFontName,
+                isBold,
+                isItalic,
+                colorHex,
+                align,
+                lineHeightPt: finalLineHeightPt,
+                singleLineNoWrap: finalSingleNoWrap,
+              });
+              store.update((draft) => {
+                const target = draft.tabs.find((t) => t.doc.docId === tab.doc.docId);
+                if (target) {
+                  target.doc = updatedDoc;
+                  target.dirty = true;
+                  draft.statusMessage = "Texto agregado (Ctrl+Z para deshacer)";
+                }
+              });
+            } catch (err) {
+              hold.remove();
+              console.error("Failed to add floating text:", err);
+              store.update((draft) => {
+                draft.statusMessage = `Error al agregar texto: ${String(err)}`;
+              });
+            }
+            return;
+          }
 
-        try {
-          let updatedDoc: DocumentInfo;
-          if (moved && !styleOrWrapChanged && newText === para.text) {
-            updatedDoc = await moveParagraph(tab.doc.docId, pageIndex, {
-              objectIndices: para.objectIndices,
-              dxPt,
-              dyPt,
+          const dxPt = (curLeftPx - initialLeftPx) / pxPerPt;
+          const dyPt = -(curTopPx - initialTopPx) / pxPerPt;
+          const moved = Math.abs(dxPt) > 0.25 || Math.abs(dyPt) > 0.25;
+          const sizeChanged = Math.abs(fontSizePt - para.fontSizePt) > 0.05;
+          const styleOrWrapChanged =
+            dirty ||
+            sizeChanged ||
+            isBold !== para.isBold ||
+            isItalic !== para.isItalic ||
+            colorHex !== para.colorHex ||
+            align !== "left" ||
+            widthManuallyResized;
+
+          if (!moved && !styleOrWrapChanged && newText === para.text) {
+            cleanupEditor(true);
+            return;
+          }
+
+          const hold = createCommitHold(!cleanBgApplied);
+          cleanupEditor(false);
+          try {
+            let updatedDoc: DocumentInfo;
+            if (moved && !styleOrWrapChanged && newText === para.text) {
+              updatedDoc = await moveParagraph(tab.doc.docId, pageIndex, {
+                objectIndices: para.objectIndices,
+                dxPt,
+                dyPt,
+              });
+            } else {
+              const movedBounds = {
+                left: para.boundsPt.left + dxPt,
+                right: para.boundsPt.right + dxPt,
+                top: para.boundsPt.top + dyPt,
+                bottom: para.boundsPt.bottom + dyPt,
+              };
+              updatedDoc = await applyParagraphEdit(tab.doc.docId, pageIndex, {
+                objectIndices: para.objectIndices,
+                newText,
+                boundsPt: movedBounds,
+                baselineYPt: sizeChanged ? -1.0 : para.baselineYPt + dyPt,
+                singleLineNoWrap,
+                maxWidthPt: wrapWidthPt,
+                fontSizePt,
+                lineHeightPt: fontSizePt * lineHeightRatio,
+                fontName: rawFontName,
+                isBold,
+                isItalic,
+                colorHex,
+                align,
+              });
+            }
+            store.update((draft) => {
+              const target = draft.tabs.find((t) => t.doc.docId === tab.doc.docId);
+              if (target) {
+                target.doc = updatedDoc;
+                target.dirty = true;
+                draft.statusMessage = "Texto actualizado (Ctrl+Z para deshacer)";
+              }
             });
-          } else {
-            const movedBounds = {
-              left: para.boundsPt.left + dxPt,
-              right: para.boundsPt.right + dxPt,
-              top: para.boundsPt.top + dyPt,
-              bottom: para.boundsPt.bottom + dyPt,
-            };
-            updatedDoc = await applyParagraphEdit(tab.doc.docId, pageIndex, {
-              objectIndices: para.objectIndices,
-              newText,
-              boundsPt: movedBounds,
-              baselineYPt: sizeChanged ? -1.0 : para.baselineYPt + dyPt,
-              singleLineNoWrap,
-              maxWidthPt: wrapWidthPt,
-              fontSizePt,
-              lineHeightPt: fontSizePt * lineHeightRatio,
-              fontName: rawFontName,
-              isBold,
-              isItalic,
-              colorHex,
-              align,
+          } catch (err) {
+            hold.remove();
+            if (preEditSnapshot) {
+              const c = slot.querySelector<HTMLCanvasElement>(".pdf-page-canvas");
+              c?.getContext("2d")?.putImageData(preEditSnapshot, 0, 0);
+            }
+            console.error("Failed to apply paragraph edit:", err);
+            store.update((draft) => {
+              draft.statusMessage = `Error al editar texto: ${String(err)}`;
             });
           }
-          cleanupEditor();
-          store.update((draft) => {
-            const target = draft.tabs.find((t) => t.doc.docId === tab.doc.docId);
-            if (target) {
-              target.doc = updatedDoc;
-              target.dirty = true;
-              draft.statusMessage = "Texto actualizado (Ctrl+Z para deshacer)";
-            }
-          });
-        } catch (err) {
-          closed = false;
-          console.error("Failed to apply paragraph edit:", err);
-          store.update((draft) => {
-            draft.statusMessage = `Error al editar texto: ${String(err)}`;
-          });
-        }
+        })();
+        return commitPromise;
       };
 
       this.setRibbonControlsEnabled(true);
@@ -1647,13 +1986,13 @@ export class PdfViewer {
         rawFontName = fontName;
         dirty = true;
         syncStyle();
-        textarea.focus();
+        textarea.focus({ preventScroll: true });
       };
       fontSizeSel.onchange = () => {
         fontSizePt = Number(fontSizeSel.value) || fontSizePt;
         dirty = true;
         syncStyle();
-        textarea.focus();
+        textarea.focus({ preventScroll: true });
       };
       btnSizeUp.onclick = () => {
         fontSizePt = Math.min(144, Number((fontSizePt + 1).toFixed(2)));
@@ -1681,7 +2020,7 @@ export class PdfViewer {
         syncStyle();
       };
       colorInput.onchange = () => {
-        textarea.focus();
+        textarea.focus({ preventScroll: true });
       };
       btnAlignL.onclick = () => {
         align = "left";
@@ -1764,27 +2103,39 @@ export class PdfViewer {
       };
 
       const openedAtMs = Date.now();
+      let taDragStart: { x: number; y: number } | null = null;
+      let taDragged = false;
 
       textarea.addEventListener("mousedown", (e) => {
         e.stopPropagation();
         boxSelected = false;
         boxFrame.classList.remove("box-selected");
-        // Keep rapid clicks (or post-open carryover clicks) from unexpectedly selecting entire lines/box
-        if (e.detail >= 3 || (e.detail >= 2 && Date.now() - openedAtMs < 500)) {
-          e.preventDefault();
-          const off = findLiveOffsetAtClient(e.clientX, e.clientY, false);
-          textarea.focus({ preventScroll: true });
-          textarea.setSelectionRange(off, off);
-        }
+        taDragStart = { x: e.clientX, y: e.clientY };
+        taDragged = false;
+        const onTaMove = (me: MouseEvent) => {
+          if (taDragStart && Math.hypot(me.clientX - taDragStart.x, me.clientY - taDragStart.y) >= 3) {
+            taDragged = true;
+          }
+        };
+        const onTaUp = () => {
+          window.removeEventListener("mousemove", onTaMove);
+          window.removeEventListener("mouseup", onTaUp);
+        };
+        window.addEventListener("mousemove", onTaMove);
+        window.addEventListener("mouseup", onTaUp);
       });
 
       textarea.addEventListener("click", (e) => {
         e.stopPropagation();
+        if (!taDragged && (e.detail >= 3 || (e.detail === 2 && Date.now() - openedAtMs < 450))) {
+          const off = findLiveOffsetAtClient(e.clientX, e.clientY, false);
+          textarea.setSelectionRange(off, off);
+        }
       });
 
       textarea.addEventListener("dblclick", (e) => {
         e.stopPropagation();
-        if (Date.now() - openedAtMs < 500) {
+        if (Date.now() - openedAtMs < 450) {
           e.preventDefault();
           const off = findLiveOffsetAtClient(e.clientX, e.clientY, false);
           textarea.setSelectionRange(off, off);

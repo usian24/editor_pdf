@@ -1,3 +1,4 @@
+use crate::pdf_engine::text_reflow::ensure_clean_overlay_stream;
 use crate::pdf_engine::types::{
     AnnotationDto, InkStrokeRequest, InsertImageFileRequest, InsertImageRequest,
     MarkupAnnotationRequest, NormalizedRect, PageImageDto, PdfError, RectPt, ShapeRequest,
@@ -5,6 +6,95 @@ use crate::pdf_engine::types::{
 };
 use image::DynamicImage;
 use pdfium_render::prelude::*;
+
+fn strip_white_and_checkerboard_bg(rgba: &mut image::RgbaImage) {
+    let w = rgba.width() as usize;
+    let h = rgba.height() as usize;
+    if w == 0 || h == 0 {
+        return;
+    }
+
+    let is_pure_white = |p: &[u8]| p[0] >= 232 && p[1] >= 232 && p[2] >= 232;
+    let is_neutral_bg = |p: &[u8]| -> bool {
+        let max_c = p[0].max(p[1]).max(p[2]);
+        let min_c = p[0].min(p[1]).min(p[2]);
+        min_c >= 176 && (max_c - min_c) <= 18
+    };
+
+    let mut border_gray = 0usize;
+    let mut border_white = 0usize;
+    let raw = rgba.as_raw();
+    for x in 0..w {
+        for y in [0usize, h.saturating_sub(1)] {
+            let off = (y * w + x) * 4;
+            let p = &raw[off..off + 4];
+            if is_pure_white(p) {
+                border_white += 1;
+            } else if is_neutral_bg(p) {
+                border_gray += 1;
+            }
+        }
+    }
+    let has_checkerboard = border_gray >= 4 && border_white >= 4;
+
+    if has_checkerboard {
+        for px in rgba.pixels_mut() {
+            if is_neutral_bg(&px.0) {
+                px.0[3] = 0;
+            }
+        }
+        return;
+    }
+
+    let mut visited = vec![false; w * h];
+    let mut queue = std::collections::VecDeque::new();
+    for x in 0..w {
+        for y in [0usize, h - 1] {
+            let idx = y * w + x;
+            if !visited[idx] {
+                visited[idx] = true;
+                queue.push_back((x, y));
+            }
+        }
+    }
+    for y in 0..h {
+        for x in [0usize, w - 1] {
+            let idx = y * w + x;
+            if !visited[idx] {
+                visited[idx] = true;
+                queue.push_back((x, y));
+            }
+        }
+    }
+
+    while let Some((cx, cy)) = queue.pop_front() {
+        let px = rgba.get_pixel_mut(cx as u32, cy as u32);
+        if px.0[3] == 0 || is_neutral_bg(&px.0) {
+            px.0[3] = 0;
+            let neighbors = [
+                (cx.wrapping_sub(1), cy, cx > 0),
+                (cx + 1, cy, cx + 1 < w),
+                (cx, cy.wrapping_sub(1), cy > 0),
+                (cx, cy + 1, cy + 1 < h),
+            ];
+            for (nx, ny, valid) in neighbors {
+                if valid {
+                    let nidx = ny * w + nx;
+                    if !visited[nidx] {
+                        visited[nidx] = true;
+                        queue.push_back((nx, ny));
+                    }
+                }
+            }
+        }
+    }
+
+    for px in rgba.pixels_mut() {
+        if is_pure_white(&px.0) {
+            px.0[3] = 0;
+        }
+    }
+}
 
 fn parse_color_with_alpha(hex: &str, alpha: u8) -> PdfColor {
     let clean = hex.trim().trim_start_matches('#');
@@ -492,11 +582,7 @@ pub fn insert_image_on_doc(
 
     let final_img: DynamicImage = if req.remove_white_bg {
         let mut rgba = decoded.to_rgba8();
-        for pixel in rgba.pixels_mut() {
-            if pixel[0] > 230 && pixel[1] > 230 && pixel[2] > 230 {
-                pixel[3] = 0;
-            }
-        }
+        strip_white_and_checkerboard_bg(&mut rgba);
         DynamicImage::ImageRgba8(rgba)
     } else {
         decoded
@@ -506,6 +592,7 @@ pub fn insert_image_on_doc(
         .pages()
         .get(idx)
         .map_err(|_| PdfError::InvalidPage(page_index))?;
+    ensure_clean_overlay_stream(&mut page)?;
     let pw = page.width().value.max(100.0);
     let ph = page.height().value.max(100.0);
 
@@ -649,6 +736,7 @@ pub fn update_image_transform_on_doc(
 
     obj.transform(sx, 0.0, 0.0, sy, dx, dy)
         .map_err(|e| PdfError::Pdfium(format!("{e:?}")))?;
+    ensure_clean_overlay_stream(&mut page)?;
     page.regenerate_content()
         .map_err(|e| PdfError::Pdfium(format!("{e:?}")))?;
     Ok(())
@@ -738,7 +826,7 @@ pub fn remove_image_white_bg_on_doc(
     object_index: u32,
 ) -> Result<(), PdfError> {
     let idx = u16::try_from(page_index).map_err(|_| PdfError::InvalidPage(page_index))?;
-    let cleaned: DynamicImage = {
+    let (cleaned, orig_left, orig_bottom, orig_w, orig_h): (DynamicImage, f32, f32, f32, f32) = {
         let page = doc
             .pages()
             .get(idx)
@@ -747,47 +835,119 @@ pub fn remove_image_white_bg_on_doc(
             .objects()
             .get(object_index as usize)
             .map_err(|e| PdfError::Pdfium(format!("{e:?}")))?;
+        let rect = obj
+            .bounds()
+            .map_err(|e| PdfError::Pdfium(format!("{e:?}")))?
+            .to_rect();
+        let orig_left = rect.left().value;
+        let orig_bottom = rect.bottom().value;
+        let orig_w = (rect.right().value - orig_left).abs().max(1.0);
+        let orig_h = (rect.top().value - orig_bottom).abs().max(1.0);
+
         let Some(img_obj) = obj.as_image_object() else {
             return Err(PdfError::ImageEncode(
                 "El objeto seleccionado no es una imagen".to_string(),
             ));
         };
         let decoded = img_obj
-            .get_processed_image(doc)
-            .or_else(|_| img_obj.get_raw_image())
+            .get_raw_image()
+            .or_else(|_| img_obj.get_processed_image(doc))
             .map_err(|e| PdfError::Pdfium(format!("{e:?}")))?;
         let mut rgba = decoded.to_rgba8();
-        for px in rgba.pixels_mut() {
-            if px[0] > 230 && px[1] > 230 && px[2] > 230 {
-                px[3] = 0;
-            }
-        }
-        DynamicImage::ImageRgba8(rgba)
+        strip_white_and_checkerboard_bg(&mut rgba);
+        (DynamicImage::ImageRgba8(rgba), orig_left, orig_bottom, orig_w, orig_h)
     };
 
+    let target = object_index as usize;
     let mut page = doc
         .pages()
         .get(idx)
         .map_err(|_| PdfError::InvalidPage(page_index))?;
-    let mut obj = page
-        .objects()
-        .get(object_index as usize)
+    let count = page.objects().len();
+    if target >= count {
+        return Err(PdfError::Pdfium("Índice de imagen fuera de rango".to_string()));
+    }
+
+    // Replace the image object via create_image_object at exact Z-order and bounds
+    // (avoiding FPDFImageObj_SetBitmap matrix shrinkage bugs on regenerate_content).
+    let mut all_objs = Vec::with_capacity(count);
+    for _ in 0..count {
+        let mut obj = page
+            .objects_mut()
+            .remove_object_at_index(0)
+            .map_err(|e| PdfError::Pdfium(format!("{e:?}")))?;
+        let _ = obj.transform(1.0, 0.0, 0.0, 1.0, 0.0, 0.0);
+        all_objs.push(obj);
+    }
+
+    page.regenerate_content()
         .map_err(|e| PdfError::Pdfium(format!("{e:?}")))?;
-    match &mut obj {
-        PdfPageObject::Image(img_obj) => {
-            img_obj
-                .set_image(&cleaned)
+
+    for (i, obj) in all_objs.into_iter().enumerate() {
+        if i == target {
+            std::mem::forget(obj);
+            page.objects_mut()
+                .create_image_object(
+                    PdfPoints::new(orig_left),
+                    PdfPoints::new(orig_bottom),
+                    &cleaned,
+                    Some(PdfPoints::new(orig_w)),
+                    Some(PdfPoints::new(orig_h)),
+                )
+                .map_err(|e| PdfError::Pdfium(format!("{e:?}")))?;
+        } else {
+            page.objects_mut()
+                .add_object(obj)
                 .map_err(|e| PdfError::Pdfium(format!("{e:?}")))?;
         }
-        _ => {
-            return Err(PdfError::ImageEncode(
-                "El objeto seleccionado no es una imagen".to_string(),
-            ));
-        }
     }
+
     page.regenerate_content()
         .map_err(|e| PdfError::Pdfium(format!("{e:?}")))?;
     Ok(())
+}
+
+pub fn extract_image_rgba_frame(
+    doc: &PdfDocument<'static>,
+    page_index: u32,
+    object_index: u32,
+) -> Result<Vec<u8>, PdfError> {
+    let idx = u16::try_from(page_index).map_err(|_| PdfError::InvalidPage(page_index))?;
+    let page = doc
+        .pages()
+        .get(idx)
+        .map_err(|_| PdfError::InvalidPage(page_index))?;
+    let obj = page
+        .objects()
+        .get(object_index as usize)
+        .map_err(|e| PdfError::Pdfium(format!("{e:?}")))?;
+    let Some(img_obj) = obj.as_image_object() else {
+        return Err(PdfError::ImageEncode(
+            "El objeto seleccionado no es una imagen".to_string(),
+        ));
+    };
+    let decoded = img_obj
+        .get_raw_image()
+        .or_else(|_| img_obj.get_processed_image(doc))
+        .map_err(|e| PdfError::Pdfium(format!("{e:?}")))?;
+    let max_dim = decoded.width().max(decoded.height());
+    let resized = if max_dim > 900 {
+        let scale = 900.0 / max_dim as f32;
+        let nw = (decoded.width() as f32 * scale).round().max(1.0) as u32;
+        let nh = (decoded.height() as f32 * scale).round().max(1.0) as u32;
+        decoded.resize(nw, nh, image::imageops::FilterType::Triangle)
+    } else {
+        decoded
+    };
+    let rgba_img = resized.to_rgba8();
+    let w = rgba_img.width();
+    let h = rgba_img.height();
+    let raw = rgba_img.into_raw();
+    let mut frame = Vec::with_capacity(8 + raw.len());
+    frame.extend_from_slice(&w.to_le_bytes());
+    frame.extend_from_slice(&h.to_le_bytes());
+    frame.extend_from_slice(&raw);
+    Ok(frame)
 }
 
 #[cfg(test)]
@@ -982,7 +1142,48 @@ mod tests {
             };
             assert_eq!(front_imgs[0].object_index, total_objs - 1);
 
+            let before_bg = list_page_images_on_page(&doc.pages().get(0).unwrap())[0].bounds_pt.clone();
             remove_image_white_bg_on_doc(&mut doc, 0, front_imgs[0].object_index).unwrap();
+            let after_bg = list_page_images_on_page(&doc.pages().get(0).unwrap())[0].bounds_pt.clone();
+            let img_frame = extract_image_rgba_frame(&doc, 0, front_imgs[0].object_index).unwrap();
+            assert!(img_frame.len() > 8);
+            let _ = crate::pdf_engine::text_reflow::render_page_excluding_objects(
+                &mut doc,
+                0,
+                400,
+                &[front_imgs[0].object_index],
+            )
+            .unwrap();
+            let imgs_restored = {
+                let page = doc.pages().get(0).unwrap();
+                list_page_images_on_page(&page)
+            };
+            assert!(
+                (imgs_restored[0].bounds_pt.left - 210.0).abs() < 0.5,
+                "before_bg={before_bg:?}, after_bg={after_bg:?}, after_excl={:?}",
+                imgs_restored[0].bounds_pt
+            );
+            assert!((imgs_restored[0].bounds_pt.bottom - 320.0).abs() < 0.5);
+
+            // Verify fake-PNG checkerboard removal preserves colored logo pixels
+            let mut checker = image::RgbaImage::new(16, 16);
+            for y in 0..16u32 {
+                for x in 0..16u32 {
+                    let is_center = x >= 5 && x <= 10 && y >= 5 && y <= 10;
+                    if is_center {
+                        checker.put_pixel(x, y, image::Rgba([20, 85, 165, 255]));
+                    } else if ((x / 2) + (y / 2)) % 2 == 0 {
+                        checker.put_pixel(x, y, image::Rgba([255, 255, 255, 255]));
+                    } else {
+                        checker.put_pixel(x, y, image::Rgba([204, 204, 204, 255]));
+                    }
+                }
+            }
+            strip_white_and_checkerboard_bg(&mut checker);
+            assert_eq!(checker.get_pixel(0, 0).0[3], 0);
+            assert_eq!(checker.get_pixel(2, 0).0[3], 0);
+            assert_eq!(checker.get_pixel(7, 7).0[3], 255);
+
             delete_page_object_on_doc(&mut doc, 0, front_imgs[0].object_index).unwrap();
             let imgs_empty = {
                 let page = doc.pages().get(0).unwrap();
