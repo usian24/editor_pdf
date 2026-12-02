@@ -69,8 +69,8 @@
 ### 4. Visor de alto rendimiento y gestión de páginas
 - **Renderizado bajo demanda y sin bloqueos:** Hilo worker dedicado para PDFium (`pdfium-worker`) comunicado por canales `tokio::sync::oneshot` e `mpsc` sin saturar el hilo de UI.
 - **Frames RGBA sin compresión PNG intermedia + Caché LRU de `150 MB`:** Entrega buffers binarios crudos `[width_le, height_le, ...rgba]` directamente al `<canvas>` e invalida únicamente las páginas/documentos modificados.
-- **Panel lateral (`Sidebar.ts`):** Miniaturas cargadas perezosamente con `IntersectionObserver`, reordenamiento de páginas por *drag & drop*, y árbol de marcadores interactivo.
-- **Operaciones de documento:** Rotar (`-90°` / `+90°`), insertar página en blanco, eliminar páginas, extraer página actual a un nuevo PDF y unir múltiples PDFs.
+- **Panel lateral (`Sidebar.ts`):** Miniaturas cargadas perezosamente con `IntersectionObserver`, reordenamiento de páginas por *drag & drop*, tarjeta `+ Agregar hoja` al final (y también al pie del visor principal), copiar/pegar/duplicar hojas conservando su contenido editable (`Ctrl+C`, `Ctrl+V`, `Ctrl+D` o clic derecho), y árbol de marcadores interactivo.
+- **Operaciones de documento:** Rotar (`-90°` / `+90°`), insertar página en blanco al final o después de la hoja actual, duplicar página editable, insertar otro PDF dentro del documento abierto (`Insertar PDF` / `Insertar otro PDF`), eliminar páginas, extraer página actual a un nuevo PDF y unir múltiples PDFs.
 
 ### 5. Historial universal (`Ctrl+Z` / `Ctrl+Y`) y UI Word-Style
 - **Interfaz limpia sin barra nativa redundante:** Ventana *frameless* (`decorations: false`) con controles de ventana integrados, Ribbon organizado en **Archivo** (*Backstage* con recientes y arrastrar/soltar `.pdf`), **Inicio**, **Insertar**, **Dibujar** y **Páginas**, y tema **Blanco y Escarlata** (con soporte de tema oscuro).
@@ -174,7 +174,7 @@ Todos los comandos registrados en `tauri::generate_handler!` ([src-tauri/src/lib
 | :--- | :--- |
 | **`document`** | `open_document`, `close_document`, `save_document`, `get_bookmarks`, `search_text`, `undo_document`, `redo_document` |
 | **`render`** | `render_page`, `render_page_excluding`, `render_thumbnail`, `get_page_text_layout` |
-| **`pages`** | `rotate_pages`, `delete_pages`, `insert_blank_page`, `reorder_pages`, `extract_pages`, `merge_documents` |
+| **`pages`** | `rotate_pages`, `delete_pages`, `insert_blank_page`, `duplicate_page`, `reorder_pages`, `extract_pages`, `merge_documents`, `append_pdf` |
 | **`content`** | `extract_editable_paragraphs`, `apply_paragraph_edit`, `add_text_box`, `move_paragraph`, `apply_redactions` |
 | **`annotations`** | `list_annotations`, `add_markup_annotation`, `add_ink_stroke`, `add_shape`, `add_sticky_note`, `update_sticky_note`, `delete_annotation`, `insert_image`, `insert_image_file`, `list_page_images`, `update_image_transform`, `delete_page_object`, `set_image_z_order`, `remove_image_white_bg`, `read_image_data_url` |
 
@@ -188,7 +188,7 @@ Todos los comandos registrados en `tauri::generate_handler!` ([src-tauri/src/lib
 | **`Ctrl + S`** / **`Ctrl + Shift + S`** | Guardar / Guardar como |
 | **`Ctrl + F`** | Buscar texto en el documento |
 | **`Ctrl + Z`** / **`Ctrl + Y`** (o **`Ctrl + Shift + Z`**) | Deshacer / Rehacer cambios en el documento |
-| **`Ctrl + C`** / **`Ctrl + V`** / **`Ctrl + D`** | Copiar texto con estilo, pegar o duplicar bloque con formato exacto |
+| **`Ctrl + C`** / **`Ctrl + V`** / **`Ctrl + D`** | Copiar texto con estilo o copiar/pegar/duplicar página entera editable (cuando el panel Miniaturas tiene el foco) |
 | **`Ctrl + W`** | Cerrar pestaña activa |
 | **`Ctrl + +`** / **`Ctrl + -`** / **`Ctrl + 0`** (o **`Ctrl + Rueda`**) | Acercar, alejar o ajustar página |
 | **`V`** / **`H`** / **`E`** *(fuera de edición)* | Cambiar a **Seleccionar**, **Mano** o **Editar texto** |

@@ -107,6 +107,19 @@ enum WorkerCmd {
         output_path: String,
         reply: oneshot::Sender<Result<(), PdfError>>,
     },
+    DuplicatePage {
+        source_doc_id: String,
+        source_index: u32,
+        target_doc_id: String,
+        target_index: u32,
+        reply: oneshot::Sender<Result<DocumentInfo, PdfError>>,
+    },
+    AppendPdf {
+        doc_id: String,
+        paths: Vec<String>,
+        at_index: Option<u32>,
+        reply: oneshot::Sender<Result<DocumentInfo, PdfError>>,
+    },
     ExtractEditableParagraphs {
         doc_id: String,
         page_index: u32,
@@ -385,6 +398,40 @@ impl PdfEngineHandle {
                             reply,
                         } => {
                             let res = handle_merge(pdfium, &paths, &output_path);
+                            let _ = reply.send(res);
+                        }
+                        WorkerCmd::DuplicatePage {
+                            source_doc_id,
+                            source_index,
+                            target_doc_id,
+                            target_index,
+                            reply,
+                        } => {
+                            let res = handle_duplicate_page(
+                                pdfium,
+                                &mut docs,
+                                &mut cache,
+                                &source_doc_id,
+                                source_index,
+                                &target_doc_id,
+                                target_index,
+                            );
+                            let _ = reply.send(res);
+                        }
+                        WorkerCmd::AppendPdf {
+                            doc_id,
+                            paths,
+                            at_index,
+                            reply,
+                        } => {
+                            let res = handle_append_pdf(
+                                pdfium,
+                                &mut docs,
+                                &mut cache,
+                                &doc_id,
+                                &paths,
+                                at_index,
+                            );
                             let _ = reply.send(res);
                         }
                         WorkerCmd::ExtractEditableParagraphs {
@@ -819,6 +866,38 @@ impl PdfEngineHandle {
         .await
     }
 
+    pub async fn duplicate_page(
+        &self,
+        source_doc_id: String,
+        source_index: u32,
+        target_doc_id: String,
+        target_index: u32,
+    ) -> Result<DocumentInfo, PdfError> {
+        self.call(|reply| WorkerCmd::DuplicatePage {
+            source_doc_id,
+            source_index,
+            target_doc_id,
+            target_index,
+            reply,
+        })
+        .await
+    }
+
+    pub async fn append_pdf(
+        &self,
+        doc_id: String,
+        paths: Vec<String>,
+        at_index: Option<u32>,
+    ) -> Result<DocumentInfo, PdfError> {
+        self.call(|reply| WorkerCmd::AppendPdf {
+            doc_id,
+            paths,
+            at_index,
+            reply,
+        })
+        .await
+    }
+
     pub async fn extract_editable_paragraphs(
         &self,
         doc_id: String,
@@ -1175,7 +1254,9 @@ fn reply_init_error(cmd: WorkerCmd, msg: &str) {
         | WorkerCmd::UpdateImageTransform { reply, .. }
         | WorkerCmd::DeletePageObject { reply, .. }
         | WorkerCmd::SetImageZOrder { reply, .. }
-        | WorkerCmd::RemoveImageWhiteBg { reply, .. } => {
+        | WorkerCmd::RemoveImageWhiteBg { reply, .. }
+        | WorkerCmd::DuplicatePage { reply, .. }
+        | WorkerCmd::AppendPdf { reply, .. } => {
             let _ = reply.send(Err(err));
         }
         WorkerCmd::ListAnnotations { reply, .. } => {
@@ -1813,6 +1894,93 @@ fn handle_merge(
     Ok(())
 }
 
+fn handle_duplicate_page(
+    pdfium: &'static Pdfium,
+    docs: &mut HashMap<String, OpenDoc>,
+    cache: &mut RenderCache,
+    source_doc_id: &str,
+    source_index: u32,
+    target_doc_id: &str,
+    target_index: u32,
+) -> Result<DocumentInfo, PdfError> {
+    let mut temp_doc = {
+        let src_open = docs
+            .get(source_doc_id)
+            .ok_or_else(|| PdfError::DocumentNotFound(source_doc_id.to_string()))?;
+        let src_len = src_open.doc.pages().len() as u32;
+        if source_index >= src_len {
+            return Err(PdfError::InvalidPage(source_index));
+        }
+        let mut tmp = pdfium
+            .create_new_pdf()
+            .map_err(|e| PdfError::Pdfium(format!("{e:?}")))?;
+        tmp.pages_mut()
+            .copy_page_from_document(&src_open.doc, source_index as u16, 0)
+            .map_err(|e| PdfError::Pdfium(format!("{e:?}")))?;
+        tmp
+    };
+
+    let target_open = docs
+        .get_mut(target_doc_id)
+        .ok_or_else(|| PdfError::DocumentNotFound(target_doc_id.to_string()))?;
+    push_undo_snapshot(target_open);
+
+    let dest = (target_index as u16).min(target_open.doc.pages().len());
+    target_open
+        .doc
+        .pages_mut()
+        .copy_page_from_document(&mut temp_doc, 0, dest)
+        .map_err(|e| PdfError::Pdfium(format!("{e:?}")))?;
+
+    target_open.revision += 1;
+    cache.invalidate_doc(target_doc_id);
+    Ok(build_doc_info(target_doc_id, target_open))
+}
+
+fn handle_append_pdf(
+    pdfium: &'static Pdfium,
+    docs: &mut HashMap<String, OpenDoc>,
+    cache: &mut RenderCache,
+    doc_id: &str,
+    paths: &[String],
+    at_index: Option<u32>,
+) -> Result<DocumentInfo, PdfError> {
+    let open = docs
+        .get_mut(doc_id)
+        .ok_or_else(|| PdfError::DocumentNotFound(doc_id.to_string()))?;
+    if paths.is_empty() {
+        return Ok(build_doc_info(doc_id, open));
+    }
+
+    let mut loaded_docs = Vec::with_capacity(paths.len());
+    for path in paths {
+        let src = pdfium
+            .load_pdf_from_file(path, None)
+            .map_err(|e| PdfError::OpenFailed(format!("{path}: {e:?}")))?;
+        loaded_docs.push(src);
+    }
+
+    push_undo_snapshot(open);
+    let mut insert_pos = at_index
+        .map(|i| (i as u16).min(open.doc.pages().len()))
+        .unwrap_or_else(|| open.doc.pages().len());
+
+    for src in &loaded_docs {
+        let count = src.pages().len();
+        for p in 0..count {
+            open.doc
+                .pages_mut()
+                .copy_page_from_document(src, p, insert_pos)
+                .map_err(|e| PdfError::Pdfium(format!("{e:?}")))?;
+            insert_pos += 1;
+        }
+    }
+
+    open.revision += 1;
+    cache.invalidate_doc(doc_id);
+    Ok(build_doc_info(doc_id, open))
+}
+
 fn handle_extract_paragraphs(
     docs: &HashMap<String, OpenDoc>,
     doc_id: &str,
@@ -2026,4 +2194,118 @@ fn handle_list_page_images(
         .get(idx)
         .map_err(|_| PdfError::InvalidPage(page_index))?;
     Ok(list_page_images_on_page(&page))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::pdf_engine::types::AddTextBoxRequest;
+
+    #[test]
+    fn duplicates_page_preserving_editable_text_and_appends_external_pdf() {
+        crate::pdf_engine::run_with_test_pdfium(|pdfium| {
+            let mut docs: HashMap<String, OpenDoc> = HashMap::new();
+            let mut cache = RenderCache::new(4 * 1024 * 1024);
+
+            let mut doc = pdfium.create_new_pdf().unwrap();
+            doc.pages_mut()
+                .create_page_at_start(PdfPagePaperSize::a4())
+                .unwrap();
+
+            add_text_box_on_doc(
+                &mut doc,
+                0,
+                &AddTextBoxRequest {
+                    text: "Hoja original editable".to_string(),
+                    x_pt: 72.0,
+                    y_top_pt: 740.0,
+                    max_width_pt: 300.0,
+                    font_size_pt: 14.0,
+                    font_name: "Arial".to_string(),
+                    is_bold: true,
+                    is_italic: false,
+                    color_hex: "#111827".to_string(),
+                    align: Some("left".to_string()),
+                    line_height_pt: None,
+                    single_line_no_wrap: true,
+                },
+            )
+            .unwrap();
+
+            docs.insert(
+                "doc1".to_string(),
+                OpenDoc {
+                    path: "doc1.pdf".to_string(),
+                    password: None,
+                    revision: 1,
+                    doc,
+                    undo_stack: Vec::new(),
+                    redo_stack: Vec::new(),
+                },
+            );
+
+            // 1. Duplicate page 0 -> page 1
+            let info = handle_duplicate_page(pdfium, &mut docs, &mut cache, "doc1", 0, "doc1", 1)
+                .unwrap();
+            assert_eq!(info.page_count, 2);
+            assert!(info.can_undo);
+
+            let copied_paras = handle_extract_paragraphs(&docs, "doc1", 1).unwrap();
+            assert!(
+                copied_paras.iter().any(|p| p.text.contains("Hoja original editable")),
+                "La página copiada debe conservar texto editable"
+            );
+
+            // 2. Append external PDF into current open doc
+            let tmp_path = std::env::temp_dir().join(format!("append_test_{}.pdf", Uuid::new_v4()));
+            {
+                let mut ext = pdfium.create_new_pdf().unwrap();
+                ext.pages_mut()
+                    .create_page_at_start(PdfPagePaperSize::a4())
+                    .unwrap();
+                add_text_box_on_doc(
+                    &mut ext,
+                    0,
+                    &AddTextBoxRequest {
+                        text: "Contenido PDF externo".to_string(),
+                        x_pt: 72.0,
+                        y_top_pt: 700.0,
+                        max_width_pt: 280.0,
+                        font_size_pt: 12.0,
+                        font_name: "Arial".to_string(),
+                        is_bold: false,
+                        is_italic: false,
+                        color_hex: "#000000".to_string(),
+                        align: Some("left".to_string()),
+                        line_height_pt: None,
+                        single_line_no_wrap: true,
+                    },
+                )
+                .unwrap();
+                ext.save_to_file(&tmp_path).unwrap();
+            }
+
+            let appended = handle_append_pdf(
+                pdfium,
+                &mut docs,
+                &mut cache,
+                "doc1",
+                &[tmp_path.to_string_lossy().to_string()],
+                None,
+            )
+            .unwrap();
+            let _ = std::fs::remove_file(&tmp_path);
+
+            assert_eq!(appended.page_count, 3);
+            let ext_paras = handle_extract_paragraphs(&docs, "doc1", 2).unwrap();
+            assert!(
+                ext_paras.iter().any(|p| p.text.contains("Contenido PDF externo")),
+                "El PDF integrado debe ser editable en el documento actual"
+            );
+
+            // 3. Undo restores page count back to 2
+            let undone = handle_undo(pdfium, &mut docs, &mut cache, "doc1").unwrap();
+            assert_eq!(undone.page_count, 2);
+        });
+    }
 }

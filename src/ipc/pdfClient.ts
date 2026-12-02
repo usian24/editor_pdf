@@ -208,6 +208,32 @@ export async function mergeDocuments(
   return invoke("merge_documents", { paths, outputPath });
 }
 
+export async function duplicatePage(
+  sourceDocId: string,
+  sourceIndex: number,
+  targetDocId: string,
+  targetIndex: number
+): Promise<DocumentInfo> {
+  return invoke<DocumentInfo>("duplicate_page", {
+    sourceDocId,
+    sourceIndex,
+    targetDocId,
+    targetIndex,
+  });
+}
+
+export async function appendPdf(
+  docId: string,
+  paths: string[],
+  atIndex?: number
+): Promise<DocumentInfo> {
+  return invoke<DocumentInfo>("append_pdf", {
+    docId,
+    paths,
+    atIndex: atIndex ?? null,
+  });
+}
+
 export interface RectPt {
   left: number;
   top: number;

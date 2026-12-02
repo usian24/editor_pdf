@@ -53,12 +53,17 @@ export class PdfViewer {
   private isGrabbing = false;
   private grabStart = { x: 0, y: 0, scrollLeft: 0, scrollTop: 0 };
   private imageLayer: ImageLayerController;
+  private onAddBlankAtEnd: (() => void) | null = null;
 
   constructor(container: HTMLElement, ribbonGroup: HTMLElement) {
     this.container = container;
     this.ribbonGroup = ribbonGroup;
     this.imageLayer = new ImageLayerController(container, this.handleImageMutated);
     this.bindEvents();
+  }
+
+  public setOnAddBlankAtEnd(cb: () => void): void {
+    this.onAddBlankAtEnd = cb;
   }
 
   private bindEvents(): void {
@@ -466,6 +471,16 @@ export class PdfViewer {
       slot.append(canvas, maskLayer, searchLayer, imageLayer, textLayer, editLayer, annotLayer);
       frag.appendChild(slot);
     }
+
+    const addEndBtn = document.createElement("button");
+    addEndBtn.type = "button";
+    addEndBtn.className = "viewer-add-page-card";
+    addEndBtn.title = "Agregar una hoja en blanco al final del documento";
+    addEndBtn.innerHTML = `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round"><line x1="12" y1="5" x2="12" y2="19"></line><line x1="5" y1="12" x2="19" y2="12"></line></svg><span>Agregar hoja en blanco</span>`;
+    addEndBtn.addEventListener("click", () => {
+      this.onAddBlankAtEnd?.();
+    });
+    frag.appendChild(addEndBtn);
 
     this.container.appendChild(frag);
     this.setupObserver();

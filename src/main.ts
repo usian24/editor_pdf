@@ -4,6 +4,7 @@ import { getCurrentWebview } from "@tauri-apps/api/webview";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import {
   addTextBox,
+  appendPdf,
   closeDocument,
   deletePages,
   extractPages,
@@ -71,19 +72,31 @@ function showToast(msg: string): void {
 }
 
 const viewer = new PdfViewer(viewerContainer, ribbonFontGroup);
-const sidebar = new SidebarPanel(
-  sidebarContent,
-  (pageIdx) => {
+const sidebar = new SidebarPanel(sidebarContent, {
+  onJumpToPage: (pageIdx) => {
     viewer.scrollToPage(pageIdx);
     store.update((draft) => {
       const active = draft.tabs.find((t) => t.doc.docId === draft.activeTabId);
       if (active) active.currentPage = pageIdx;
     });
   },
-  (updatedTab) => {
+  onDocUpdated: (updatedTab, jumpToPage) => {
     viewer.render(updatedTab, store.get().toolMode);
-  }
-);
+    if (typeof jumpToPage === "number") {
+      window.setTimeout(() => viewer.scrollToPage(jumpToPage), 30);
+    }
+  },
+  onAppendExternalPdfAt: (atIndex) => {
+    void handleAppendExternalPdf(atIndex);
+  },
+  onToast: (msg) => showToast(msg),
+});
+
+viewer.setOnAddBlankAtEnd(() => {
+  const tab = store.getActiveTab();
+  if (!tab) return;
+  void sidebar.insertBlankAt(tab.doc.pageCount);
+});
 
 async function openPdfPath(path: string): Promise<void> {
   try {
@@ -316,6 +329,42 @@ async function handleMergePdfs(): Promise<void> {
   }
 }
 
+async function handleAppendExternalPdf(atIndex?: number): Promise<void> {
+  const tab = store.getActiveTab();
+  if (!tab) return;
+  const picked = await open({
+    multiple: true,
+    title: "Selecciona uno o más PDFs para integrar dentro de este documento",
+    filters: [{ name: "Documentos PDF", extensions: ["pdf"] }],
+  });
+  if (!picked) return;
+  const paths = Array.isArray(picked) ? picked : [picked];
+  if (paths.length === 0) return;
+
+  const insertAt = atIndex ?? tab.doc.pageCount;
+  const oldCount = tab.doc.pageCount;
+  try {
+    const updated = await appendPdf(tab.doc.docId, paths, insertAt);
+    const addedCount = Math.max(0, updated.pageCount - oldCount);
+    const firstNewPage = Math.min(insertAt, Math.max(0, updated.pageCount - 1));
+    const bookmarks = await getBookmarks(tab.doc.docId).catch(() => tab.bookmarks);
+    store.update((draft) => {
+      const t = draft.tabs.find((x) => x.doc.docId === tab.doc.docId);
+      if (t) {
+        t.doc = updated;
+        t.dirty = true;
+        t.bookmarks = bookmarks;
+        t.currentPage = firstNewPage;
+      }
+      draft.statusMessage = `PDF integrado (+${addedCount} hojas editables · Ctrl+Z para deshacer)`;
+    });
+    window.setTimeout(() => viewer.scrollToPage(firstNewPage), 40);
+    showToast(`Se integraron ${addedCount} página(s) listas para editar`);
+  } catch (err) {
+    showToast(`Error al insertar PDF: ${String(err)}`);
+  }
+}
+
 async function runSearch(query: string): Promise<void> {
   const tab = store.getActiveTab();
   if (!tab) return;
@@ -469,7 +518,10 @@ function renderUI(): void {
     "btnRotateLeft",
     "btnRotateRight",
     "btnInsertBlank",
+    "btnDuplicatePage",
     "btnDeletePage",
+    "btnAppendPdf",
+    "btnInsertPdf",
     "btnExtract",
     "btnSearch",
     "btnEditText",
@@ -665,8 +717,14 @@ document.getElementById("btnSave")!.addEventListener("click", () => void handleS
 document.getElementById("btnRotateLeft")!.addEventListener("click", () => void handleRotate(-90));
 document.getElementById("btnRotateRight")!.addEventListener("click", () => void handleRotate(90));
 document.getElementById("btnInsertBlank")!.addEventListener("click", () => void handleInsertBlank());
+document.getElementById("btnDuplicatePage")!.addEventListener("click", () => {
+  const t = store.getActiveTab();
+  if (t) void sidebar.duplicateAt(t.currentPage);
+});
 document.getElementById("btnDeletePage")!.addEventListener("click", () => void handleDeleteCurrentPage());
 document.getElementById("btnExtract")!.addEventListener("click", () => void handleExtractCurrentPage());
+document.getElementById("btnAppendPdf")!.addEventListener("click", () => void handleAppendExternalPdf());
+document.getElementById("btnInsertPdf")!.addEventListener("click", () => void handleAppendExternalPdf());
 document.getElementById("btnMerge")!.addEventListener("click", () => void handleMergePdfs());
 
 async function handleUndo(): Promise<void> {
@@ -1248,6 +1306,7 @@ window.addEventListener("keydown", (e) => {
       }
     }
   } else if (ctrl && e.key.toLowerCase() === "v") {
+    if (sidebar.isFocused() && store.get().copiedPage) return;
     const tag = document.activeElement?.tagName;
     if (!viewer.hasActiveEdit() && tag !== "INPUT" && tag !== "TEXTAREA" && store.getActiveTab()) {
       const copied = store.get().copiedStyle;

@@ -29,6 +29,8 @@ pub fn run() {
             commands::pages::reorder_pages,
             commands::pages::extract_pages,
             commands::pages::merge_documents,
+            commands::pages::duplicate_page,
+            commands::pages::append_pdf,
             commands::content::extract_editable_paragraphs,
             commands::content::apply_paragraph_edit,
             commands::content::add_text_box,

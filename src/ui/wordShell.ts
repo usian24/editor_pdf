@@ -156,6 +156,13 @@ export function buildWordShellHtml(): string {
           </div>
           <div class="ribbon-label">Imágenes, Figuras y Firma</div>
         </div>
+
+        <div class="ribbon-group">
+          <div class="ribbon-row">
+            <button class="btn" id="btnInsertPdf" title="Insertar otro PDF dentro del documento abierto para editar sus hojas juntas" disabled>${icons.merge()} Insertar PDF</button>
+          </div>
+          <div class="ribbon-label">Anexar PDF</div>
+        </div>
       </div>
 
       <!-- DIBUJAR -->
@@ -192,6 +199,7 @@ export function buildWordShellHtml(): string {
             <button class="btn" id="btnRotateLeft" title="Rotar -90°" disabled>${icons.rotateLeft()} Rotar -90°</button>
             <button class="btn" id="btnRotateRight" title="Rotar +90°" disabled>${icons.rotateRight()} Rotar +90°</button>
             <button class="btn" id="btnInsertBlank" title="Insertar página en blanco" disabled>${icons.addPage()} Nueva página</button>
+            <button class="btn" id="btnDuplicatePage" title="Duplicar la página actual como una copia editable" disabled>${icons.copy()} Duplicar hoja</button>
             <button class="btn" id="btnDeletePage" title="Eliminar página actual" disabled>${icons.trash()} Eliminar</button>
           </div>
           <div class="ribbon-label">Edición de páginas</div>
@@ -199,8 +207,9 @@ export function buildWordShellHtml(): string {
 
         <div class="ribbon-group">
           <div class="ribbon-row">
+            <button class="btn" id="btnAppendPdf" title="Agregar hojas de otro PDF externo dentro de este documento" disabled>${icons.addPage()} Insertar otro PDF</button>
             <button class="btn" id="btnExtract" title="Extraer página actual" disabled>${icons.extract()} Extraer página</button>
-            <button class="btn" id="btnMerge" title="Unir múltiples PDFs">${icons.merge()} Unir PDFs</button>
+            <button class="btn" id="btnMerge" title="Unir PDFs en un archivo nuevo independiente">${icons.merge()} Unir PDFs</button>
           </div>
           <div class="ribbon-label">Documentos</div>
         </div>

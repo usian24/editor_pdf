@@ -62,6 +62,7 @@ export interface AppState {
   annotFillColor: string;
   annotStrokeWidth: number;
   copiedStyle: RichCopiedText | null;
+  copiedPage: { docId: string; pageIndex: number } | null;
   sidebarOpen: boolean;
   sidebarTab: SidebarTab;
   searchOpen: boolean;
@@ -83,6 +84,7 @@ class Store {
     annotFillColor: "none",
     annotStrokeWidth: 2,
     copiedStyle: null,
+    copiedPage: null,
     sidebarOpen: true,
     sidebarTab: "thumbnails",
     searchOpen: false,
