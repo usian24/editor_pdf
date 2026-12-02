@@ -1,5 +1,6 @@
 pub mod annotations;
 pub mod cache;
+pub mod recovery;
 pub mod text_reflow;
 pub mod types;
 pub mod worker;

@@ -273,3 +273,15 @@ pub struct UpdateImageTransformRequest {
     pub width_pt: f32,
     pub height_pt: f32,
 }
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RecoveryEntry {
+    pub recovery_id: String,
+    pub original_path: String,
+    pub file_name: String,
+    pub recovery_path: String,
+    pub updated_at_ms: u64,
+    pub page_count: u32,
+    pub revision: u64,
+}

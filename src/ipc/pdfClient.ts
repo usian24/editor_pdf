@@ -579,3 +579,37 @@ export async function applyRedactions(
     areas,
   });
 }
+
+export interface RecoveryEntry {
+  recoveryId: string;
+  originalPath: string;
+  fileName: string;
+  recoveryPath: string;
+  updatedAtMs: number;
+  pageCount: number;
+  revision: number;
+}
+
+export async function syncRecoverySnapshot(docId: string): Promise<RecoveryEntry> {
+  return invoke<RecoveryEntry>("sync_recovery_snapshot", { docId });
+}
+
+export async function listRecoveryEntries(): Promise<RecoveryEntry[]> {
+  return invoke<RecoveryEntry[]>("list_recovery_entries");
+}
+
+export async function openRecoveryEntry(recoveryId: string): Promise<DocumentInfo> {
+  return invoke<DocumentInfo>("open_recovery_entry", { recoveryId });
+}
+
+export async function discardRecoveryEntry(recoveryId: string): Promise<void> {
+  return invoke("discard_recovery_entry", { recoveryId });
+}
+
+export async function discardRecoveryByPath(originalPath: string): Promise<void> {
+  return invoke("discard_recovery_by_path", { originalPath });
+}
+
+export async function clearAllRecoveryEntries(): Promise<void> {
+  return invoke("clear_all_recovery_entries");
+}

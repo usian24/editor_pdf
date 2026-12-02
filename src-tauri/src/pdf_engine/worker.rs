@@ -6,6 +6,7 @@ use crate::pdf_engine::annotations::{
     update_image_transform_on_doc, update_sticky_note_on_doc,
 };
 use crate::pdf_engine::cache::{RenderCache, RenderCacheKey};
+use crate::pdf_engine::recovery;
 use crate::pdf_engine::text_reflow::{
     add_text_box_on_doc, apply_paragraph_edit_on_doc, apply_redactions_on_page,
     extract_paragraphs_from_page, move_paragraph_on_doc, render_page_excluding_objects,
@@ -14,7 +15,7 @@ use crate::pdf_engine::types::{
     AddTextBoxRequest, AnnotationDto, BookmarkNode, DocumentInfo, EditableParagraph,
     InkStrokeRequest, InsertImageFileRequest, InsertImageRequest, MarkupAnnotationRequest,
     MoveParagraphRequest, NormalizedRect, PageDimension, PageImageDto, ParagraphEditRequest,
-    PdfError, RectPt, SearchMatch, ShapeRequest, StickyNoteRequest, TextCharRect,
+    PdfError, RecoveryEntry, RectPt, SearchMatch, ShapeRequest, StickyNoteRequest, TextCharRect,
     UpdateImageTransformRequest,
 };
 use image::{ImageFormat, RgbaImage};
@@ -246,6 +247,14 @@ enum WorkerCmd {
         doc_id: String,
         page_index: u32,
         object_index: u32,
+        reply: oneshot::Sender<Result<DocumentInfo, PdfError>>,
+    },
+    SyncRecoverySnapshot {
+        doc_id: String,
+        reply: oneshot::Sender<Result<RecoveryEntry, PdfError>>,
+    },
+    OpenRecoveryEntry {
+        recovery_id: String,
         reply: oneshot::Sender<Result<DocumentInfo, PdfError>>,
     },
 }
@@ -678,6 +687,14 @@ impl PdfEngineHandle {
                             let res = mutate_with_undo(&mut docs, &mut cache, &doc_id, |doc| {
                                 remove_image_white_bg_on_doc(doc, page_index, object_index)
                             });
+                            let _ = reply.send(res);
+                        }
+                        WorkerCmd::SyncRecoverySnapshot { doc_id, reply } => {
+                            let res = handle_sync_recovery(&docs, &doc_id);
+                            let _ = reply.send(res);
+                        }
+                        WorkerCmd::OpenRecoveryEntry { recovery_id, reply } => {
+                            let res = handle_open_recovery(pdfium, &mut docs, &recovery_id);
                             let _ = reply.send(res);
                         }
                     }
@@ -1207,6 +1224,16 @@ impl PdfEngineHandle {
         })
         .await
     }
+
+    pub async fn sync_recovery_snapshot(&self, doc_id: String) -> Result<RecoveryEntry, PdfError> {
+        self.call(|reply| WorkerCmd::SyncRecoverySnapshot { doc_id, reply })
+            .await
+    }
+
+    pub async fn open_recovery_entry(&self, recovery_id: String) -> Result<DocumentInfo, PdfError> {
+        self.call(|reply| WorkerCmd::OpenRecoveryEntry { recovery_id, reply })
+            .await
+    }
 }
 
 fn reply_init_error(cmd: WorkerCmd, msg: &str) {
@@ -1269,6 +1296,12 @@ fn reply_init_error(cmd: WorkerCmd, msg: &str) {
             let _ = reply.send(Err(err));
         }
         WorkerCmd::ExtractPages { reply, .. } | WorkerCmd::MergeDocuments { reply, .. } => {
+            let _ = reply.send(Err(err));
+        }
+        WorkerCmd::SyncRecoverySnapshot { reply, .. } => {
+            let _ = reply.send(Err(err));
+        }
+        WorkerCmd::OpenRecoveryEntry { reply, .. } => {
             let _ = reply.send(Err(err));
         }
     }
@@ -1437,16 +1470,18 @@ fn handle_save(
     doc_id: &str,
     target_path: Option<String>,
 ) -> Result<DocumentInfo, PdfError> {
-    let (final_dest, tmp_path, pass, next_rev, undo_stack, redo_stack) = {
+    let (old_path, final_dest, tmp_path, pass, next_rev, undo_stack, redo_stack) = {
         let open = docs
             .get_mut(doc_id)
             .ok_or_else(|| PdfError::DocumentNotFound(doc_id.to_string()))?;
-        let dest = target_path.unwrap_or_else(|| open.path.clone());
+        let orig = open.path.clone();
+        let dest = target_path.unwrap_or_else(|| orig.clone());
         let tmp = format!("{dest}.{}.tmp", Uuid::new_v4());
         open.doc
             .save_to_file(&tmp)
             .map_err(|e| PdfError::Pdfium(format!("{e:?}")))?;
         (
+            orig,
             dest,
             tmp,
             open.password,
@@ -1467,6 +1502,9 @@ fn handle_save(
         .load_pdf_from_file(&final_dest, pass)
         .map_err(|e| PdfError::OpenFailed(format!("{e:?}")))?;
 
+    let _ = recovery::remove_by_original_path(&old_path);
+    let _ = recovery::remove_by_original_path(&final_dest);
+
     let open = OpenDoc {
         path: final_dest,
         password: pass,
@@ -1478,6 +1516,52 @@ fn handle_save(
     let info = build_doc_info(doc_id, &open);
     docs.insert(doc_id.to_string(), open);
     cache.invalidate_doc(doc_id);
+    Ok(info)
+}
+
+fn handle_sync_recovery(
+    docs: &HashMap<String, OpenDoc>,
+    doc_id: &str,
+) -> Result<RecoveryEntry, PdfError> {
+    let open = docs
+        .get(doc_id)
+        .ok_or_else(|| PdfError::DocumentNotFound(doc_id.to_string()))?;
+    let bytes = open
+        .doc
+        .save_to_bytes()
+        .map_err(|e| PdfError::Pdfium(format!("{e:?}")))?;
+    let file_name = Path::new(&open.path)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("documento.pdf")
+        .to_string();
+    let page_count = open.doc.pages().len() as u32;
+    recovery::upsert_snapshot(&open.path, &file_name, page_count, open.revision, &bytes)
+}
+
+fn handle_open_recovery(
+    pdfium: &'static Pdfium,
+    docs: &mut HashMap<String, OpenDoc>,
+    recovery_id: &str,
+) -> Result<DocumentInfo, PdfError> {
+    let entry = recovery::get_entry(recovery_id)?
+        .ok_or_else(|| PdfError::OpenFailed("No se encontró el archivo en caché de recuperación".to_string()))?;
+    let bytes = std::fs::read(&entry.recovery_path)?;
+    let doc = pdfium
+        .load_pdf_from_byte_vec(bytes, None)
+        .map_err(|e| PdfError::OpenFailed(format!("{e:?}")))?;
+
+    let doc_id = Uuid::new_v4().to_string();
+    let open = OpenDoc {
+        path: entry.original_path,
+        password: None,
+        revision: entry.revision.max(1),
+        doc,
+        undo_stack: Vec::new(),
+        redo_stack: Vec::new(),
+    };
+    let info = build_doc_info(&doc_id, &open);
+    docs.insert(doc_id, open);
     Ok(info)
 }
 

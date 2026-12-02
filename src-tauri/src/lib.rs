@@ -51,6 +51,12 @@ pub fn run() {
             commands::annotations::set_image_z_order,
             commands::annotations::remove_image_white_bg,
             commands::annotations::read_image_data_url,
+            commands::recovery::sync_recovery_snapshot,
+            commands::recovery::list_recovery_entries,
+            commands::recovery::open_recovery_entry,
+            commands::recovery::discard_recovery_entry,
+            commands::recovery::discard_recovery_by_path,
+            commands::recovery::clear_all_recovery_entries,
         ])
         .run(tauri::generate_context!())
         .expect("error al iniciar Scarlet PDF");

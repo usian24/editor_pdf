@@ -5,23 +5,31 @@ import { getCurrentWindow } from "@tauri-apps/api/window";
 import {
   addTextBox,
   appendPdf,
+  clearAllRecoveryEntries,
   closeDocument,
   deletePages,
+  discardRecoveryByPath,
+  discardRecoveryEntry,
   extractPages,
   getBookmarks,
   insertBlankPage,
   insertImage,
   insertImageFile,
+  listRecoveryEntries,
   mergeDocuments,
   openDocument,
+  openRecoveryEntry,
   readImageDataUrl,
   redoDocument,
   rotatePages,
   saveDocument,
   searchText,
+  syncRecoverySnapshot,
   undoDocument,
+  type RecoveryEntry,
 } from "./ipc/pdfClient";
 import { icons } from "./ui/icons";
+import { confirmUnsavedCloseModal, showCrashRecoveryModal } from "./ui/recoveryModals";
 import { buildWordShellHtml, getRecentFiles, recordRecentFile } from "./ui/wordShell";
 import { store, type RibbonSection, type RichCopiedText, type TabSession, type ToolMode } from "./state/appState";
 import { applyMarkupToDomSelection, isAnnotationTool, isShapeTool } from "./viewer/AnnotationOverlay";
@@ -176,20 +184,110 @@ async function handleOpenDialog(): Promise<void> {
   }
 }
 
-async function handleSave(saveAs = false): Promise<void> {
-  const tab = store.getActiveTab();
-  if (!tab) return;
+const syncedRecoveryRev = new Map<string, number>();
+let recoveryDebounceTimer: number | null = null;
+let allowWindowClose = false;
+let closePromptActive = false;
+
+async function syncDirtyTabsToRecoveryCache(): Promise<void> {
+  const dirtyTabs = store.get().tabs.filter(
+    (t) => t.dirty && syncedRecoveryRev.get(t.doc.docId) !== t.doc.revision
+  );
+  for (const t of dirtyTabs) {
+    try {
+      await syncRecoverySnapshot(t.doc.docId);
+      syncedRecoveryRev.set(t.doc.docId, t.doc.revision);
+    } catch (err) {
+      console.warn("Recovery sync error:", err);
+    }
+  }
+}
+
+function scheduleRecoverySync(): void {
+  const hasUnsynced = store
+    .get()
+    .tabs.some((t) => t.dirty && syncedRecoveryRev.get(t.doc.docId) !== t.doc.revision);
+  if (!hasUnsynced) return;
+  if (recoveryDebounceTimer !== null) {
+    window.clearTimeout(recoveryDebounceTimer);
+  }
+  recoveryDebounceTimer = window.setTimeout(() => {
+    recoveryDebounceTimer = null;
+    void syncDirtyTabsToRecoveryCache();
+  }, 1800);
+}
+
+window.setInterval(() => {
+  void syncDirtyTabsToRecoveryCache();
+}, 15000);
+
+async function openRecoveredDocument(entry: RecoveryEntry): Promise<void> {
+  try {
+    const doc = await openRecoveryEntry(entry.recoveryId);
+    const bookmarks = await getBookmarks(doc.docId).catch(() => []);
+    syncedRecoveryRev.set(doc.docId, doc.revision);
+    store.update((draft) => {
+      draft.tabs.push({
+        doc,
+        dirty: true,
+        currentPage: 0,
+        zoom: 1,
+        fitMode: "fit-width",
+        selectedPages: new Set([0]),
+        bookmarks,
+        searchQuery: "",
+        searchMatches: [],
+        activeMatchIndex: -1,
+      });
+      draft.activeTabId = doc.docId;
+      draft.backstageOpen = false;
+      draft.statusMessage = `${doc.fileName} recuperado desde caché (pulsa Ctrl+S para guardar)`;
+    });
+    showToast(`${doc.fileName} recuperado (Ctrl+S para guardar cambios)`);
+  } catch (err) {
+    showToast(`No se pudo recuperar ${entry.fileName}: ${String(err)}`);
+  }
+}
+
+async function checkStartupRecovery(): Promise<void> {
+  const entries = await listRecoveryEntries().catch(() => []);
+  if (entries.length === 0) return;
+
+  showCrashRecoveryModal(entries, {
+    onRecoverOne: async (entry) => {
+      await openRecoveredDocument(entry);
+    },
+    onRecoverAll: async (allEntries) => {
+      for (const entry of allEntries) {
+        await openRecoveredDocument(entry);
+      }
+    },
+    onDiscardOne: async (entry) => {
+      await discardRecoveryEntry(entry.recoveryId).catch(() => undefined);
+    },
+    onDiscardAll: async () => {
+      await clearAllRecoveryEntries().catch(() => undefined);
+    },
+  });
+}
+
+async function handleSaveTab(tab: TabSession, saveAs = false): Promise<boolean> {
   let targetPath: string | undefined;
   if (saveAs) {
     const picked = await save({
       defaultPath: tab.doc.path,
       filters: [{ name: "Documento PDF", extensions: ["pdf"] }],
     });
-    if (!picked) return;
+    if (!picked) return false;
     targetPath = picked;
   }
+  const prevPath = tab.doc.path;
   try {
+    await viewer.commitActiveEditIfAny();
     const updated = await saveDocument(tab.doc.docId, targetPath);
+    syncedRecoveryRev.delete(tab.doc.docId);
+    await discardRecoveryByPath(prevPath).catch(() => undefined);
+    await discardRecoveryByPath(updated.path).catch(() => undefined);
     store.update((draft) => {
       const t = draft.tabs.find((x) => x.doc.docId === tab.doc.docId);
       if (t) {
@@ -199,19 +297,39 @@ async function handleSave(saveAs = false): Promise<void> {
       draft.statusMessage = `Guardado: ${updated.fileName}`;
     });
     showToast("Documento guardado correctamente");
+    return true;
   } catch (err) {
     showToast(`Error al guardar: ${String(err)}`);
+    return false;
   }
 }
 
+async function handleSave(saveAs = false): Promise<void> {
+  const tab = store.getActiveTab();
+  if (!tab) return;
+  await handleSaveTab(tab, saveAs);
+}
+
 async function handleCloseTab(docId: string): Promise<void> {
+  await viewer.commitActiveEditIfAny();
   const tab = store.get().tabs.find((t) => t.doc.docId === docId);
   if (tab?.dirty) {
-    const ok = window.confirm(
-      `"${tab.doc.fileName}" tiene cambios sin guardar. ¿Cerrar de todos modos?`
-    );
-    if (!ok) return;
+    const decision = await confirmUnsavedCloseModal({
+      title: "Los datos modificados no se guardaron",
+      message: `"${tab.doc.fileName}" tiene cambios sin guardar. Si cierras ahora, se perderán las modificaciones no guardadas.`,
+      files: [tab.doc.fileName],
+      saveLabel: "Guardar y cerrar",
+      discardLabel: "Cerrar sin guardar",
+    });
+    if (decision === "cancel") return;
+    if (decision === "save") {
+      const saved = await handleSaveTab(tab, false);
+      if (!saved) return;
+    } else {
+      await discardRecoveryByPath(tab.doc.path).catch(() => undefined);
+    }
   }
+  syncedRecoveryRev.delete(docId);
   await closeDocument(docId).catch(() => undefined);
   store.update((draft) => {
     const idx = draft.tabs.findIndex((t) => t.doc.docId === docId);
@@ -616,12 +734,63 @@ function renderUI(): void {
     pageTotal.textContent = `/ ${activeTab.doc.pageCount}`;
     zoomLabel.textContent = `${Math.round(activeTab.zoom * 100)}%`;
   }
+
+  scheduleRecoverySync();
 }
 
 store.subscribe(renderUI);
 renderUI();
 
 const appWindow = getCurrentWindow();
+
+async function handleWindowCloseConfirm(): Promise<void> {
+  if (closePromptActive) return;
+  closePromptActive = true;
+  try {
+    await viewer.commitActiveEditIfAny();
+    const dirtyTabs = store.get().tabs.filter((t) => t.dirty);
+    if (dirtyTabs.length === 0) {
+      allowWindowClose = true;
+      await appWindow.close();
+      return;
+    }
+
+    const decision = await confirmUnsavedCloseModal({
+      title: "Los datos modificados no se guardaron",
+      message:
+        dirtyTabs.length === 1
+          ? `"${dirtyTabs[0].doc.fileName}" tiene cambios sin guardar. Si cierras ahora, se perderán los datos modificados.`
+          : `Hay ${dirtyTabs.length} documentos con cambios sin guardar. Si cierras ahora, se perderán los datos modificados.`,
+      files: dirtyTabs.map((t) => t.doc.fileName),
+      saveLabel: dirtyTabs.length > 1 ? "Guardar todo y cerrar" : "Guardar y cerrar",
+      discardLabel: "Cerrar sin guardar",
+    });
+
+    if (decision === "cancel") return;
+
+    if (decision === "save") {
+      for (const tab of dirtyTabs) {
+        const ok = await handleSaveTab(tab, false);
+        if (!ok) return;
+      }
+    } else {
+      await clearAllRecoveryEntries().catch(() => undefined);
+    }
+
+    allowWindowClose = true;
+    await appWindow.close();
+  } finally {
+    closePromptActive = false;
+  }
+}
+
+void appWindow.onCloseRequested((event) => {
+  if (allowWindowClose) return;
+  const hasUnsaved = store.get().tabs.some((t) => t.dirty) || viewer.hasActiveEdit();
+  if (!hasUnsaved) return;
+  event.preventDefault();
+  void handleWindowCloseConfirm();
+});
 
 document.getElementById("btnWinMin")!.addEventListener("click", () => {
   void appWindow.minimize();
@@ -630,17 +799,12 @@ document.getElementById("btnWinMax")!.addEventListener("click", () => {
   void appWindow.toggleMaximize();
 });
 document.getElementById("btnWinClose")!.addEventListener("click", () => {
-  const dirtyTabs = store.get().tabs.filter((t) => t.dirty);
-  if (
-    dirtyTabs.length > 0 &&
-    !window.confirm(
-      `Hay ${dirtyTabs.length} documento(s) con cambios sin guardar. ¿Cerrar Scarlet PDF de todos modos?`
-    )
-  ) {
-    return;
-  }
   void appWindow.close();
 });
+
+window.setTimeout(() => {
+  void checkStartupRecovery();
+}, 180);
 
 const wordHeader = document.querySelector<HTMLElement>(".word-header")!;
 wordHeader.addEventListener("mousedown", (e) => {

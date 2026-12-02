@@ -159,8 +159,8 @@ d:\EDITOR_PDF
 │   ├── icons/                        # Iconos desktop (.ico/.icns/.png), Android e iOS
 │   └── src/
 │       ├── main.rs / lib.rs          # Inicialización Tauri y registro de comandos IPC
-│       ├── commands/                 # Endpoints IPC (document, render, pages, content, annotations)
-│       └── pdf_engine/               # Motor (worker, cache, types, text_reflow, annotations)
+│       ├── commands/                 # Endpoints IPC (document, render, pages, content, annotations, recovery)
+│       └── pdf_engine/               # Motor (worker, cache, recovery, types, text_reflow, annotations)
 └── docs/                             # Especificación técnica extendida y roadmap por módulos
 ```
 
@@ -177,6 +177,7 @@ Todos los comandos registrados en `tauri::generate_handler!` ([src-tauri/src/lib
 | **`pages`** | `rotate_pages`, `delete_pages`, `insert_blank_page`, `duplicate_page`, `reorder_pages`, `extract_pages`, `merge_documents`, `append_pdf` |
 | **`content`** | `extract_editable_paragraphs`, `apply_paragraph_edit`, `add_text_box`, `move_paragraph`, `apply_redactions` |
 | **`annotations`** | `list_annotations`, `add_markup_annotation`, `add_ink_stroke`, `add_shape`, `add_sticky_note`, `update_sticky_note`, `delete_annotation`, `insert_image`, `insert_image_file`, `list_page_images`, `update_image_transform`, `delete_page_object`, `set_image_z_order`, `remove_image_white_bg`, `read_image_data_url` |
+| **`recovery`** | `sync_recovery_snapshot`, `list_recovery_entries`, `open_recovery_entry`, `discard_recovery_entry`, `discard_recovery_by_path`, `clear_all_recovery_entries` |
 
 ---
 
